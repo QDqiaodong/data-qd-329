@@ -19,6 +19,42 @@ Expected demonstration output
 boundary=north,west invalid_box=rejected reopened_missing=none moved_inside=north
 ```
 
+## Gap scanning and probe planning
+
+`scan_gaps(bounds, minimum, emit)` scans the closed integer `Rectangle`
+`bounds` and treats every integer point whose current coverage count is less
+than `minimum` as a gap point. Gap points are connected only by shared
+up/down/left/right edges. Each maximal component is emitted once as
+`emit((anchor_x, anchor_y), size)`, where `anchor` is the lexicographically
+smallest `(x, y)` point and `size` is the exact number of integer points.
+Components are delivered in anchor order; the method returns `None`.
+
+`plan_probes(bounds, minimum, probes, budget, emit)` plans probes over the
+same components. `probes` maps 1–32-byte printable ASCII probe names to
+`(sampling_rectangle, startup_cost, channel_name)`; there are at most 16
+probes, costs are 1–32, channel names use the same ASCII rule, and
+`budget` is 0–512. A probe is eligible for a component only when its closed
+rectangle contains at least one actual point of that component. A selected
+probe may cover several components and is paid once; selected probes must
+fit the budget and use distinct channels. The optimum first maximizes the
+summed exact sizes of sampled components (each component counted once),
+then minimizes total cost, then chooses the lexicographically smallest
+sorted selected-name tuple.
+
+For every sampled component, the smallest-named eligible selected probe is
+used, and the emitted point is the lexicographically smallest component
+point inside that probe rectangle. Output is
+`emit((anchor_x, anchor_y), probe_name, (x, y))` in anchor order; components
+without a selected eligible probe produce no callback. The return value is
+`(selected_name_tuple, sampled_component_point_total, total_cost)`.
+
+Both methods load one consistent map snapshot before the first callback;
+commits made while callbacks run affect only later calls. Callback
+exceptions propagate unchanged and stop further delivery. The implementation
+uses coordinate-boundary compression, weighted horizontal runs, compact
+union-find labels, and fixed-width arrays so full int32 ranges and more than
+200,000 components remain practical in a 64 MiB address space.
+
 ## Staged maintenance releases
 
 `plan_release(changes, guards, width)` plans a sequence of waves that moves the

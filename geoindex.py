@@ -3,6 +3,7 @@ import array
 import itertools
 import sqlite3
 from bisect import bisect_left, bisect_right
+from collections.abc import Mapping
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 
@@ -289,6 +290,397 @@ def _schedule(model, pending, width, start_mask=0):
     return None
 
 
+_COORD_BIAS = 1 << 31
+_UINT32_MASK = (1 << 32) - 1
+_UINT64_MAX = (1 << 64) - 1
+
+
+def _pack_xy(x, y):
+    """Pack two signed int32 coordinates into an order-preserving Q value."""
+    return ((x + _COORD_BIAS) << 32) | (y + _COORD_BIAS)
+
+
+def _unpack_xy(packed):
+    return ((packed >> 32) - _COORD_BIAS,
+            (packed & _UINT32_MASK) - _COORD_BIAS)
+
+
+def _validate_small_int(value, low, high, description):
+    if type(value) is not int or not low <= value <= high:
+        raise ValueError(f'{description} must be an integer in [{low}, {high}]')
+    return value
+
+
+def _validate_ascii_name(name):
+    if not isinstance(name, str):
+        raise ValueError('names must be strings')
+    try:
+        raw = name.encode('ascii')
+    except UnicodeEncodeError as exc:
+        raise ValueError('names must be printable ASCII') from exc
+    if not 1 <= len(raw) <= 32 or any(not 32 <= byte <= 126 for byte in raw):
+        raise ValueError('names must be 1-32 bytes of printable ASCII')
+    return name
+
+
+def _validate_bounds(bounds):
+    if not isinstance(bounds, Rectangle):
+        raise ValueError('bounds must be a Rectangle')
+    return bounds
+
+
+def _normalize_probes(probes):
+    if not isinstance(probes, Mapping):
+        raise ValueError('probes must be a mapping')
+    items = list(probes.items())
+    if len(items) > 16:
+        raise ValueError('at most 16 probes are supported')
+    normalized = []
+    for name, specification in items:
+        _validate_ascii_name(name)
+        if not isinstance(specification, (list, tuple)) or len(specification) != 3:
+            raise ValueError('each probe must be (sampling rectangle, cost, channel)')
+        rectangle, cost, channel = specification
+        if not isinstance(rectangle, Rectangle):
+            raise ValueError('probe sampling rectangle must be a Rectangle')
+        _validate_small_int(cost, 1, 32, 'probe startup cost')
+        _validate_ascii_name(channel)
+        normalized.append((name, rectangle, cost, channel))
+    normalized.sort(key=lambda item: item[0])
+    return tuple(normalized)
+
+
+def _clip_closed_rectangle(rectangle, guard):
+    left = max(rectangle.left, guard.left)
+    right = min(rectangle.right, guard.right)
+    bottom = max(rectangle.bottom, guard.bottom)
+    top = min(rectangle.top, guard.top)
+    if left > right or bottom > top:
+        return None
+    return left, right, bottom, top
+
+
+class _RunComponentEngine:
+    """Sweep weighted gap runs and maintain 4-connected components.
+
+    Rectangle boundaries create at most O(R) coordinate lines on each axis.
+    For each y-slab the coverage profile along x is a one-dimensional event
+    sweep; maximal below-threshold x runs are rectangles.  A run can only
+    touch runs in the immediately preceding y-slab, so sorted interval
+    overlap plus a compact union-find structure joins late branches correctly.
+    The exact area of every compressed run is added without enumerating the
+    potentially 2**64 integer points.
+    """
+
+    __slots__ = ('bounds', 'minimum', 'probes', 'collect_points', 'xs', 'ys',
+                 'nx', 'ny', 'parent', 'component_sizes', 'anchors', 'masks',
+                 'run_corners', 'run_widths_x', 'run_widths_y', 'run_roots',
+                 'root_order')
+
+    def __init__(self, snapshot, bounds, minimum, probes=(), collect_points=False):
+        self.bounds = bounds
+        self.minimum = minimum
+        self.probes = tuple(probes)
+        self.collect_points = bool(collect_points and self.probes)
+
+        x_lines = {bounds.left, bounds.right + 1}
+        y_lines = {bounds.bottom, bounds.top + 1}
+        spans = []
+        for rectangle in snapshot.values():
+            clipped = _clip_closed_rectangle(rectangle, bounds)
+            if clipped is None:
+                continue
+            left, right, bottom, top = clipped
+            x0, x1 = left, right + 1
+            y0, y1 = bottom, top + 1
+            spans.append((x0, x1, y0, y1))
+            x_lines.add(x0)
+            x_lines.add(x1)
+            y_lines.add(y0)
+            y_lines.add(y1)
+
+        self.xs = sorted(x_lines)
+        self.ys = sorted(y_lines)
+        self.nx = len(self.xs) - 1
+        self.ny = len(self.ys) - 1
+        nx, ny = self.nx, self.ny
+
+        indexed_spans = []
+        for x0, x1, y0, y1 in spans:
+            indexed_spans.append((
+                bisect_left(self.xs, x0), bisect_left(self.xs, x1),
+                bisect_left(self.ys, y0), bisect_left(self.ys, y1)))
+
+        y_start_events = [[] for _ in range(ny + 1)]
+        y_end_events = [[] for _ in range(ny + 1)]
+        for xi0, xi1, yj0, yj1 in indexed_spans:
+            y_start_events[yj0].append((xi0, xi1))
+            y_end_events[yj1].append((xi0, xi1))
+
+        self.parent = array.array('i')
+        self.component_sizes = []
+        self.anchors = array.array('Q')
+        self.masks = array.array('H')
+        if self.collect_points:
+            self.run_corners = array.array('Q')
+            self.run_widths_x = array.array('Q')
+            self.run_widths_y = array.array('Q')
+            self.run_roots = array.array('i')
+        else:
+            self.run_corners = None
+            self.run_widths_x = None
+            self.run_widths_y = None
+            self.run_roots = None
+        self.root_order = None
+
+        self._sweep(y_start_events, y_end_events)
+
+    def _find(self, component):
+        parent = self.parent
+        while parent[component] != component:
+            parent[component] = parent[parent[component]]
+            component = parent[component]
+        return component
+
+    def _add_run(self, x0, x1, y0, y1,
+                 prev_x0, prev_x1, prev_component,
+                 current_x0, current_x1, current_component):
+        parent = self.parent
+        overlap = bisect_right(prev_x1, x0)
+        target = -1
+
+        # Both sides' run intervals are disjoint and sorted.  bisect locates
+        # the first previous run whose exclusive end is after this run's start.
+        while overlap < len(prev_x1):
+            if prev_x0[overlap] >= x1:
+                break
+            root = self._find(prev_component[overlap])
+            if target < 0:
+                target = root
+            elif root != target:
+                parent[root] = target
+                self.component_sizes[target] += self.component_sizes[root]
+                self.masks[target] |= self.masks[root]
+                if self.anchors[root] < self.anchors[target]:
+                    self.anchors[target] = self.anchors[root]
+            overlap += 1
+
+        area = (x1 - x0) * (y1 - y0)
+        anchor_packed = _pack_xy(x0, y0)
+        if target < 0:
+            target = len(parent)
+            parent.append(target)
+            self.component_sizes.append(area)
+            self.anchors.append(anchor_packed)
+            self.masks.append(0)
+        else:
+            self.component_sizes[target] += area
+            if anchor_packed < self.anchors[target]:
+                self.anchors[target] = anchor_packed
+
+        run_mask = 0
+        for probe_bit, (_, rectangle, _, _) in enumerate(self.probes):
+            # Run coordinates are half-open integer spans; probe coordinates
+            # are closed, so convert the probe's right/top to exclusive ends.
+            if (rectangle.left < x1 and rectangle.right + 1 > x0
+                    and rectangle.bottom < y1 and rectangle.top + 1 > y0):
+                run_mask |= 1 << probe_bit
+
+        self.masks[target] |= run_mask
+
+        if self.collect_points:
+            self.run_corners.append(anchor_packed)
+            self.run_widths_x.append(x1 - x0)
+            self.run_widths_y.append(y1 - y0)
+            self.run_roots.append(target)
+
+        current_x0.append(x0)
+        current_x1.append(x1)
+        current_component.append(target)
+        return target
+
+    def _sweep(self, y_start_events, y_end_events):
+        nx = self.nx
+        ny = self.ny
+        xs = self.xs
+        ys = self.ys
+        minimum = self.minimum
+
+        # Difference array for the x coverage profile of rectangles active in
+        # the current y-slab.  Values are counts/events and stay int16-safe.
+        x_difference = array.array('h', [0]) * (nx + 1)
+        previous_x0 = []
+        previous_x1 = []
+        previous_component = []
+
+        for j in range(ny):
+            for xi0, xi1 in y_end_events[j]:
+                x_difference[xi0] -= 1
+                x_difference[xi1] += 1
+            for xi0, xi1 in y_start_events[j]:
+                x_difference[xi0] += 1
+                x_difference[xi1] -= 1
+
+            y0 = ys[j]
+            y1 = ys[j + 1]
+            current_x0 = []
+            current_x1 = []
+            current_component = []
+
+            coverage = 0
+            run_start = -1
+            for i in range(nx):
+                coverage += x_difference[i]
+                if coverage < minimum:
+                    if run_start < 0:
+                        run_start = i
+                elif run_start >= 0:
+                    self._add_run(
+                        xs[run_start], xs[i], y0, y1,
+                        previous_x0, previous_x1, previous_component,
+                        current_x0, current_x1, current_component)
+                    run_start = -1
+
+            if run_start >= 0:
+                self._add_run(
+                    xs[run_start], xs[nx], y0, y1,
+                    previous_x0, previous_x1, previous_component,
+                    current_x0, current_x1, current_component)
+
+            previous_x0 = current_x0
+            previous_x1 = current_x1
+            previous_component = current_component
+
+    def sorted_root_order(self):
+        if self.root_order is None:
+            order = [component for component in range(len(self.parent))
+                     if self.parent[component] == component]
+            order.sort(key=self.anchors.__getitem__)
+            self.root_order = order
+        return self.root_order
+
+    def representative_points(self, selected_mask):
+        """Compute one lex-min intersection point per final component.
+
+        Probe bit order is the sorted probe-name order.  Intersecting the
+        component mask with the selected mask and taking the lowest set bit
+        gives the smallest-name applicable selected probe.  Stored runs are
+        replayed once after all unions are known.
+        """
+        component_count = len(self.parent)
+        choice = array.array('b', [-1]) * component_count
+        for component in range(component_count):
+            if self.parent[component] != component:
+                continue
+            applicable = self.masks[component] & selected_mask
+            if applicable:
+                choice[component] = (
+                    (applicable & -applicable).bit_length() - 1)
+
+        best_packed = array.array('Q', [_UINT64_MAX]) * component_count
+        corners = self.run_corners
+        widths_x = self.run_widths_x
+        widths_y = self.run_widths_y
+        run_roots = self.run_roots
+        probes = self.probes
+
+        for run_index in range(len(corners)):
+            component = self._find(run_roots[run_index])
+            probe_bit = choice[component]
+            if probe_bit < 0:
+                continue
+            x0, y0 = _unpack_xy(corners[run_index])
+            x1 = x0 + widths_x[run_index]
+            y1 = y0 + widths_y[run_index]
+            rectangle = probes[probe_bit][1]
+            if not (rectangle.left < x1 and rectangle.right + 1 > x0
+                    and rectangle.bottom < y1 and rectangle.top + 1 > y0):
+                continue
+
+            point_x = x0 if x0 >= rectangle.left else rectangle.left
+            point_y = y0 if y0 >= rectangle.bottom else rectangle.bottom
+            packed = _pack_xy(point_x, point_y)
+            if packed < best_packed[component]:
+                best_packed[component] = packed
+
+        # The run geometry is no longer needed; release its compact arrays.
+        self.run_corners = None
+        self.run_widths_x = None
+        self.run_widths_y = None
+        self.run_roots = None
+        return choice, best_packed
+
+
+def _select_probes(masks, sizes, probes, budget):
+    probe_count = len(probes)
+    if probe_count == 0:
+        return 0, 0, 0, ()
+
+    subset_count = 1 << probe_count
+    exact_mask_weight = [0] * subset_count
+    total_points = 0
+    for mask, size in zip(masks, sizes):
+        exact_mask_weight[mask] += size
+        total_points += size
+
+    # zeta[t] = total size of components whose eligibility mask is a subset
+    # of t.  For selected set s, components not covered by s have masks
+    # disjoint from s, hence masks subset of the complement of s.
+    zeta = exact_mask_weight.copy()
+    for bit in range(probe_count):
+        step = 1 << bit
+        block = step << 1
+        for base in range(0, subset_count, block):
+            for mask in range(base + step, base + block):
+                zeta[mask] += zeta[mask - step]
+
+    channel_ids = {}
+    channel_of_probe = []
+    for _, _, _, channel in probes:
+        channel_of_probe.append(channel_ids.setdefault(
+            channel, len(channel_ids)))
+
+    full_mask = subset_count - 1
+    best_mask = 0
+    best_gained = 0
+    best_cost = 0
+    best_names = ()
+
+    for selected in range(subset_count):
+        cost = 0
+        channel_bits = 0
+        valid = True
+        names = []
+        for bit in range(probe_count):
+            if not (selected & (1 << bit)):
+                continue
+            name, _, probe_cost, channel = probes[bit]
+            cost += probe_cost
+            channel_bit = 1 << channel_of_probe[bit]
+            if channel_bits & channel_bit:
+                valid = False
+                break
+            channel_bits |= channel_bit
+            names.append(name)
+
+        if not valid or cost > budget:
+            continue
+
+        uncovered = zeta[full_mask ^ selected]
+        gained = total_points - uncovered
+        names_tuple = tuple(names)
+        if (gained > best_gained
+                or (gained == best_gained and cost < best_cost)
+                or (gained == best_gained and cost == best_cost
+                    and names_tuple < best_names)):
+            best_mask = selected
+            best_gained = gained
+            best_cost = cost
+            best_names = names_tuple
+
+    return best_mask, best_gained, best_cost, best_names
+
+
 class Coverage:
     def __init__(self, path):
         self.path = path
@@ -327,6 +719,57 @@ class Coverage:
                               'WHERE b.left<=? AND b.right>=? AND b.bottom<=? AND b.top>=? ORDER BY a.name',
                               (x, x, y, y))
             return tuple(name for name, in rows)
+
+    # ------------------------------------------------------------------
+    # Gap scanning and probe planning
+    # ------------------------------------------------------------------
+    def scan_gaps(self, bounds, minimum, emit):
+        _validate_bounds(bounds)
+        _validate_small_int(minimum, 1, 1024, 'minimum')
+        if not callable(emit):
+            raise ValueError('emit must be callable')
+
+        # Load one consistent map section before any component is emitted.
+        snapshot = self._load_snapshot()
+        engine = _RunComponentEngine(snapshot, bounds, minimum)
+        for component_id in engine.sorted_root_order():
+            anchor = _unpack_xy(engine.anchors[component_id])
+            emit(anchor, engine.component_sizes[component_id])
+        return None
+
+    def plan_probes(self, bounds, minimum, probes, budget, emit):
+        _validate_bounds(bounds)
+        _validate_small_int(minimum, 1, 1024, 'minimum')
+        normalized_probes = _normalize_probes(probes)
+        _validate_small_int(budget, 0, 512, 'budget')
+        if not callable(emit):
+            raise ValueError('emit must be callable')
+
+        snapshot = self._load_snapshot()
+        # The same sweep builds connectivity, all-probe eligibility masks,
+        # and compact run geometry used after the global choice is known.
+        engine = _RunComponentEngine(
+            snapshot, bounds, minimum, normalized_probes, collect_points=True)
+        order = engine.sorted_root_order()
+        selected_mask, gained, total_cost, selected_names = _select_probes(
+            (engine.masks[component_id] for component_id in order),
+            (engine.component_sizes[component_id] for component_id in order),
+            normalized_probes, budget)
+
+        if selected_mask == 0:
+            return selected_names, gained, total_cost
+
+        choices, representative_points = engine.representative_points(
+            selected_mask)
+        for component_id in order:
+            probe_bit = choices[component_id]
+            if probe_bit < 0:
+                continue
+            anchor = _unpack_xy(engine.anchors[component_id])
+            point = _unpack_xy(representative_points[component_id])
+            emit(anchor, normalized_probes[probe_bit][0], point)
+
+        return selected_names, gained, total_cost
 
     # ------------------------------------------------------------------
     # Release planning
