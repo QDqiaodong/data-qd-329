@@ -1,6 +1,10 @@
 """Resolve maintenance coverage from transactional integer rectangle indexing."""
 import array
+import hashlib
+import hmac
 import itertools
+import json
+import re
 import sqlite3
 from bisect import bisect_left, bisect_right
 from collections.abc import Mapping
@@ -831,6 +835,93 @@ class Coverage:
         return {name: Rectangle(left, right, bottom, top)
                 for name, left, right, bottom, top in rows}
 
+    # ------------------------------------------------------------------
+    # Edge window export (JSON Lines transport)
+    # ------------------------------------------------------------------
+    def export_window(self, id, revision, bounds, sink):
+        _validate_window_id(id)
+        _validate_revision(revision)
+        _validate_bounds(bounds)
+        sink_write = getattr(sink, 'write', None)
+        if not callable(sink_write):
+            # Also tolerate a bare callable sink accepting bytes.
+            if callable(sink):
+                sink_write = sink
+            else:
+                raise ValueError(
+                    'sink must be a binary write end with write(bytes)')
+        bl, br, bb, bt = bounds.left, bounds.right, bounds.bottom, bounds.top
+
+        # Materialize one consistent base-map section into a private temp
+        # table before the first byte is written.  The materializing
+        # INSERT ... SELECT is a single statement snapshot; after commit the
+        # main database lock is released, so a stalled sink never blocks
+        # other processes from reading or updating the main map.  The temp
+        # table is disk-backed and scanned in name order, keeping a full
+        # 65536-region, 1024-byte-name package inside a 64 MiB address space.
+        conn = sqlite3.connect(self.path, timeout=30)
+        try:
+            conn.execute('PRAGMA cache_size=-2048')
+            conn.execute('PRAGMA mmap_size=0')
+            conn.execute('PRAGMA temp_store=1')
+            conn.execute('''CREATE TEMP TABLE _export_window_regions (
+                name TEXT PRIMARY KEY,
+                left INTEGER NOT NULL, right INTEGER NOT NULL,
+                bottom INTEGER NOT NULL, top INTEGER NOT NULL
+            ) WITHOUT ROWID''')
+            conn.execute('''
+                INSERT INTO _export_window_regions(name, left, right, bottom, top)
+                SELECT a.name,
+                       MAX(b.left, ?), MIN(b.right, ?),
+                       MAX(b.bottom, ?), MIN(b.top, ?)
+                FROM boxes b JOIN areas a ON a.id = b.id
+                WHERE b.left <= ? AND b.right >= ?
+                  AND b.bottom <= ? AND b.top >= ?
+            ''', (bl, br, bb, bt, br, bl, bt, bb))
+            conn.commit()
+
+            total = conn.execute(
+                'SELECT COUNT(*) FROM _export_window_regions').fetchone()[0]
+            if total > _WINDOW_REGION_MAX:
+                raise ValueError('window package exceeds 65536 regions')
+            for (name,) in conn.execute(
+                    'SELECT name FROM _export_window_regions'):
+                _validate_window_name(name)
+
+            digest = hashlib.sha256()
+            header_bytes = _window_json_line(
+                ['window', id, revision, [bl, br, bb, bt]])
+            if len(header_bytes) > _WINDOW_LINE_MAX:
+                raise ValueError('window header line exceeds 8192 bytes')
+            sink_write(header_bytes)
+            digest.update(header_bytes)
+
+            count = 0
+            cursor = conn.execute('''
+                SELECT name, left, right, bottom, top
+                FROM _export_window_regions ORDER BY name
+            ''')
+            for name, left, right, bottom, top in cursor:
+                line_bytes = _window_json_line(
+                    [name, left, right, bottom, top])
+                if len(line_bytes) > _WINDOW_LINE_MAX:
+                    raise ValueError('window region line exceeds 8192 bytes')
+                # The sink contract is "write(bytes) accepts all or raises";
+                # write errors propagate untouched and the receiver drops the
+                # incomplete package.
+                sink_write(line_bytes)
+                digest.update(line_bytes)
+                count += 1
+
+            tail_bytes = _window_json_line(
+                ['end', count, digest.hexdigest()])
+            if len(tail_bytes) > _WINDOW_LINE_MAX:
+                raise ValueError('window end line exceeds 8192 bytes')
+            sink_write(tail_bytes)
+            return None
+        finally:
+            conn.close()
+
     def _classify(self, snapshot, parsed, order):
         pending = []
         for name in order:
@@ -922,3 +1013,527 @@ class Coverage:
                     db.execute('INSERT OR REPLACE INTO boxes VALUES (?,?,?,?,?)',
                                (key, target.left, target.right, target.bottom, target.top))
         return 'applied'
+
+
+# ---------------------------------------------------------------------------
+# Edge window package format and the bounded-slot edge cache
+# ---------------------------------------------------------------------------
+
+_WINDOW_ID_MAX = 64
+_WINDOW_NAME_MAX = 1024
+_WINDOW_REGION_MAX = 65536
+_WINDOW_LINE_MAX = 8192
+_REVISION_MAX = (1 << 63) - 1
+_SHA256_HEX = re.compile(r'[0-9a-f]{64}\Z')
+
+
+def _validate_window_id(value):
+    if not isinstance(value, str):
+        raise ValueError('window id must be a string')
+    try:
+        raw = value.encode('ascii')
+    except UnicodeEncodeError as exc:
+        raise ValueError('window id must be printable ASCII') from exc
+    if (not 1 <= len(raw) <= _WINDOW_ID_MAX
+            or any(not 32 <= byte <= 126 for byte in raw)):
+        raise ValueError('window id must be 1-64 bytes of printable ASCII')
+    return value
+
+
+def _validate_revision(value):
+    # bool is a subclass of int but versions must be real integers.
+    if type(value) is not int or not 1 <= value <= _REVISION_MAX:
+        raise ValueError('revision must be an integer in [1, 2**63-1]')
+    return value
+
+
+def _validate_window_name(value):
+    if not isinstance(value, str):
+        raise ValueError('region name must be a string')
+    try:
+        raw = value.encode('ascii')
+    except UnicodeEncodeError as exc:
+        raise ValueError('region name must be printable ASCII') from exc
+    if (not 1 <= len(raw) <= _WINDOW_NAME_MAX
+            or any(not 32 <= byte <= 126 for byte in raw)):
+        raise ValueError('region name must be 1-1024 bytes of printable ASCII')
+    return value
+
+
+def _parse_rectangle_array(value, description):
+    if not isinstance(value, list) or len(value) != 4:
+        raise ValueError(f'{description} must be a four-integer array')
+    left, right, bottom, top = value
+    # _coordinates rejects bools, non-ints and values outside signed int32.
+    _coordinates((left, right, bottom, top))
+    if left > right or bottom > top:
+        raise ValueError(f'{description} is inverted')
+    return left, right, bottom, top
+
+
+def _window_json_line(value):
+    return (json.dumps(value, separators=(',', ':'), ensure_ascii=True)
+            + '\n').encode('utf-8')
+
+
+def _clip_tuple(rect, guard):
+    """Clip closed integer rect tuple to closed guard tuple; None if disjoint."""
+    left, right, bottom, top = rect
+    gl, gr, gb, gt = guard
+    clipped_left = max(left, gl)
+    clipped_right = min(right, gr)
+    clipped_bottom = max(bottom, gb)
+    clipped_top = min(top, gt)
+    if (clipped_left > clipped_right
+            or clipped_bottom > clipped_top):
+        return None
+    return clipped_left, clipped_right, clipped_bottom, clipped_top
+
+
+class _WindowLineReader:
+    """Reassemble JSON Lines from a source exposing only sequential read(n).
+
+    read(n) is allowed to return short reads.  Only one line plus a small
+    read chunk is buffered, so an overlong or hostile stream cannot grow the
+    working set beyond the line bound.
+    """
+
+    __slots__ = ('source', 'buffer', 'line_limit')
+
+    def __init__(self, source, line_limit=_WINDOW_LINE_MAX):
+        if not hasattr(source, 'read'):
+            raise ValueError('install source must provide read(n)')
+        self.source = source
+        self.buffer = b''
+        self.line_limit = line_limit
+
+    def read_line(self):
+        while True:
+            newline = self.buffer.find(b'\n')
+            if newline >= 0:
+                line = self.buffer[:newline + 1]
+                self.buffer = self.buffer[newline + 1:]
+                return line
+            if len(self.buffer) > self.line_limit:
+                raise ValueError('window line exceeds 8192 bytes')
+            chunk = self.source.read(65536)
+            if chunk is None:
+                chunk = b''
+            if isinstance(chunk, memoryview):
+                chunk = chunk.tobytes()
+            elif not isinstance(chunk, (bytes, bytearray)):
+                raise ValueError('source.read(n) must return bytes')
+            if not chunk:
+                if self.buffer:
+                    # Clean EOF in the middle of a line: return the residual
+                    # so the JSON/format validation reports the truncation.
+                    line = self.buffer
+                    self.buffer = b''
+                    return line
+                return b''
+            self.buffer += bytes(chunk)
+
+
+def _select_retention(windows):
+    """Minimum-cardinality retention set, lex-smallest sorted id tuple on ties.
+
+    Each window is ``(id, revision, left, right, bottom, top)``.  Build the
+    integer boundary grid of every window bound (at most 2*13 lines per axis
+    for 12 slots plus the new package).  Window membership and the maximum
+    revision are constant inside each compressed cell.  Same-revision
+    overlapping windows are conflict-checked before this runs and carry
+    identical per-name facts in their overlap, so hitting every cell's set of
+    maximum-revision windows preserves both the winning revision and the hit
+    name tuple at every integer point of the union.
+    """
+    m = len(windows)
+    xs = sorted({coord for window in windows
+                 for coord in (window[2], window[3] + 1)})
+    ys = sorted({coord for window in windows
+                 for coord in (window[4], window[5] + 1)})
+
+    constraints = []
+    for i in range(len(xs) - 1):
+        probe_x = xs[i]
+        for j in range(len(ys) - 1):
+            probe_y = ys[j]
+            best_revision = None
+            for window in windows:
+                _wid, revision, left, right, bottom, top = window
+                if (left <= probe_x < right + 1
+                        and bottom <= probe_y < top + 1
+                        and (best_revision is None
+                             or revision > best_revision)):
+                    best_revision = revision
+            if best_revision is None:
+                continue
+            best_mask = 0
+            for index, window in enumerate(windows):
+                _wid, revision, left, right, bottom, top = window
+                if (revision == best_revision
+                        and left <= probe_x < right + 1
+                        and bottom <= probe_y < top + 1):
+                    best_mask |= 1 << index
+            constraints.append(best_mask)
+
+    best_ids = None
+    for size in range(1, m + 1):
+        for combo in itertools.combinations(range(m), size):
+            subset_mask = 0
+            for index in combo:
+                subset_mask |= 1 << index
+            if all(subset_mask & mask for mask in constraints):
+                ids = tuple(sorted(windows[index][0] for index in combo))
+                if best_ids is None or ids < best_ids:
+                    best_ids = ids
+        if best_ids is not None:
+            return best_ids
+    raise RuntimeError('retention selection found no feasible set')
+
+
+class EdgeCoverage:
+    """Bounded-slot edge cache of versioned coverage windows."""
+
+    SCHEMA = '''
+    CREATE TABLE IF NOT EXISTS edge_meta (
+        key TEXT PRIMARY KEY,
+        value INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS edge_windows (
+        id TEXT PRIMARY KEY,
+        revision INTEGER NOT NULL,
+        left INTEGER NOT NULL,
+        right INTEGER NOT NULL,
+        bottom INTEGER NOT NULL,
+        top INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS edge_regions (
+        window_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        left INTEGER NOT NULL,
+        right INTEGER NOT NULL,
+        bottom INTEGER NOT NULL,
+        top INTEGER NOT NULL,
+        ord INTEGER NOT NULL,
+        UNIQUE (window_id, name)
+    );
+    CREATE INDEX IF NOT EXISTS edge_regions_geo
+        ON edge_regions(window_id, left, right, bottom, top);
+    '''
+
+    def __init__(self, path, slots):
+        # bool is an int subclass but slot counts are real integers.
+        if type(slots) is not int or not 1 <= slots <= 12:
+            raise ValueError('slots must be an integer in [1, 12]')
+        self.path = path
+        self.slots = slots
+        conn = sqlite3.connect(self.path, timeout=30)
+        try:
+            conn.execute('PRAGMA cache_size=-2048')
+            conn.execute('PRAGMA mmap_size=0')
+            conn.executescript(self.SCHEMA)
+            row = conn.execute(
+                'SELECT value FROM edge_meta WHERE key = ?',
+                ('slots',)).fetchone()
+            if row is None:
+                conn.execute(
+                    'INSERT INTO edge_meta(key, value) VALUES (?, ?)',
+                    ('slots', slots))
+                conn.commit()
+            elif row[0] != slots:
+                raise ValueError('EdgeCoverage slots are fixed after creation')
+        finally:
+            conn.close()
+
+    @contextmanager
+    def _db(self, *, write=False):
+        conn = sqlite3.connect(self.path, timeout=30)
+        try:
+            conn.execute('PRAGMA cache_size=-2048')
+            conn.execute('PRAGMA mmap_size=0')
+            conn.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
+            yield conn
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def retained(self):
+        with self._db() as db:
+            return tuple(row[0] for row in db.execute(
+                'SELECT id FROM edge_windows ORDER BY id'))
+
+    def match(self, x, y):
+        with self._db() as db:
+            covering = db.execute(
+                'SELECT id, revision FROM edge_windows '
+                'WHERE left <= ? AND right >= ? '
+                'AND bottom <= ? AND top >= ?',
+                (x, x, y, y)).fetchall()
+            if not covering:
+                return None
+            revision = max(row[1] for row in covering)
+            rows = db.execute('''
+                SELECT DISTINCT r.name
+                FROM edge_regions r
+                JOIN edge_windows w ON w.id = r.window_id
+                WHERE w.revision = ?
+                  AND w.left <= ? AND w.right >= ?
+                  AND w.bottom <= ? AND w.top >= ?
+                  AND r.left <= ? AND r.right >= ?
+                  AND r.bottom <= ? AND r.top >= ?
+                ORDER BY r.name
+            ''', (revision, x, x, y, y, x, x, y, y)).fetchall()
+            return revision, tuple(name for name, in rows)
+
+    # ------------------------------------------------------------------
+    # Package ingestion
+    # ------------------------------------------------------------------
+    def install(self, source):
+        reader = _WindowLineReader(source)
+        # Autocommit mode gives explicit control over the staging transaction
+        # and the final atomic replacement transaction.  The staging temp
+        # table is private to this connection and never locks the edge file
+        # while the source stream is stalled.
+        conn = sqlite3.connect(self.path, timeout=30, isolation_level=None)
+        try:
+            conn.execute('PRAGMA cache_size=-2048')
+            conn.execute('PRAGMA mmap_size=0')
+            conn.execute('PRAGMA temp_store=1')
+            conn.execute('''CREATE TEMP TABLE stage_regions (
+                ord INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                left INTEGER NOT NULL, right INTEGER NOT NULL,
+                bottom INTEGER NOT NULL, top INTEGER NOT NULL
+            )''')
+
+            header_raw = reader.read_line()
+            if not header_raw:
+                raise ValueError('empty window package')
+            window_id, revision, bounds = _parse_window_header(header_raw)
+            digest = hashlib.sha256()
+            digest.update(header_raw)
+
+            count = 0
+            last_name = None
+            tail = None
+            conn.execute('BEGIN')
+            try:
+                while True:
+                    raw = reader.read_line()
+                    if not raw:
+                        raise ValueError(
+                            'truncated window package: missing end line')
+                    try:
+                        obj = json.loads(raw)
+                    except ValueError as exc:
+                        raise ValueError(
+                            'invalid JSON line in window package') from exc
+                    if (isinstance(obj, list) and len(obj) == 3
+                            and obj[0] == 'end'):
+                        tail = obj
+                        break
+                    name, rect = _parse_region_record(obj)
+                    if last_name is not None and name <= last_name:
+                        raise ValueError(
+                            'region names must be unique and ascending')
+                    last_name = name
+                    if count >= _WINDOW_REGION_MAX:
+                        raise ValueError(
+                            'window package exceeds 65536 regions')
+                    if not (rect[0] >= bounds[0] and rect[1] <= bounds[1]
+                            and rect[2] >= bounds[2]
+                            and rect[3] <= bounds[3]):
+                        raise ValueError(
+                            'region rectangle lies outside window bounds')
+                    digest.update(raw)
+                    conn.execute(
+                        'INSERT INTO stage_regions'
+                        '(ord, name, left, right, bottom, top) '
+                        'VALUES (?, ?, ?, ?, ?, ?)',
+                        (count, name, rect[0], rect[1], rect[2], rect[3]))
+                    count += 1
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+
+            _verify_end_tail(tail, count, digest)
+            if reader.read_line() != b'':
+                raise ValueError('trailing data after window end line')
+
+            return self._decide_and_commit(
+                conn, window_id, revision, bounds)
+        finally:
+            conn.close()
+
+    def _decide_and_commit(self, conn, window_id, revision, bounds):
+        conn.execute('BEGIN IMMEDIATE')
+        try:
+            rows = conn.execute(
+                'SELECT id, revision, left, right, bottom, top '
+                'FROM edge_windows').fetchall()
+            existing_ids = {row[0] for row in rows}
+
+            if window_id in existing_ids:
+                same = next(row for row in rows if row[0] == window_id)
+                (_sid, stored_revision, stored_left, stored_right,
+                 stored_bottom, stored_top) = same
+                header_identical = (
+                    stored_revision == revision
+                    and (stored_left, stored_right,
+                         stored_bottom, stored_top) == bounds)
+                if not header_identical or not self._stage_equals_stored(
+                        conn, window_id):
+                    # A retained id only accepts the exact same package.
+                    return 'conflict'
+                windows = rows
+                new_id = None
+            else:
+                if self._stage_conflicts(conn, revision, bounds, rows):
+                    return 'conflict'
+                windows = list(rows) + [
+                    (window_id, revision, bounds[0], bounds[1],
+                     bounds[2], bounds[3])]
+                new_id = window_id
+
+            chosen = _select_retention(windows)
+            if len(chosen) > self.slots:
+                # Nothing is written; the open transaction is rolled back by
+                # the connection close in install's finally block.
+                return 'capacity'
+
+            keep = tuple(chosen)
+            placeholders = ','.join('?' for _ in keep)
+            conn.execute(
+                f'DELETE FROM edge_regions WHERE window_id NOT IN '
+                f'({placeholders})', keep)
+            conn.execute(
+                f'DELETE FROM edge_windows WHERE id NOT IN '
+                f'({placeholders})', keep)
+            if new_id is not None and new_id in keep:
+                conn.execute(
+                    'INSERT INTO edge_windows'
+                    '(id, revision, left, right, bottom, top) '
+                    'VALUES (?, ?, ?, ?, ?, ?)',
+                    (window_id, revision, bounds[0], bounds[1],
+                     bounds[2], bounds[3]))
+                conn.execute('''
+                    INSERT INTO edge_regions
+                        (window_id, name, left, right, bottom, top, ord)
+                    SELECT ?, name, left, right, bottom, top, ord
+                    FROM stage_regions ORDER BY ord
+                ''', (window_id,))
+            conn.commit()
+            return 'accepted'
+        except BaseException:
+            conn.rollback()
+            raise
+
+    @staticmethod
+    def _stage_equals_stored(conn, window_id):
+        stage_count = conn.execute(
+            'SELECT COUNT(*) FROM stage_regions').fetchone()[0]
+        stored_count = conn.execute(
+            'SELECT COUNT(*) FROM edge_regions WHERE window_id = ?',
+            (window_id,)).fetchone()[0]
+        if stage_count != stored_count:
+            return False
+        mismatched = conn.execute('''
+            SELECT 1 FROM stage_regions s
+            JOIN edge_regions r
+              ON r.window_id = ? AND r.name = s.name
+            WHERE r.left <> s.left OR r.right <> s.right
+               OR r.bottom <> s.bottom OR r.top <> s.top
+            LIMIT 1
+        ''', (window_id,)).fetchone()
+        if mismatched is not None:
+            return False
+        missing = conn.execute('''
+            SELECT 1 FROM stage_regions s
+            WHERE NOT EXISTS (
+                SELECT 1 FROM edge_regions r
+                WHERE r.window_id = ? AND r.name = s.name)
+            LIMIT 1
+        ''', (window_id,)).fetchone()
+        return missing is None
+
+    @staticmethod
+    def _stage_conflicts(conn, revision, bounds, retained_rows):
+        nl, nr, nb, nt = bounds
+        for row in retained_rows:
+            wid, stored_revision, left, right, bottom, top = row
+            if stored_revision != revision:
+                continue
+            # Closed-rectangle overlap test.
+            if left > nr or right < nl or bottom > nt or top < nb:
+                continue
+            overlap = (max(left, nl), min(right, nr),
+                       max(bottom, nb), min(top, nt))
+
+            current = conn.execute('''
+                SELECT s.name, s.left, s.right, s.bottom, s.top,
+                       w.left, w.right, w.bottom, w.top
+                FROM stage_regions s
+                LEFT JOIN edge_regions w
+                  ON w.window_id = ? AND w.name = s.name
+            ''', (wid,))
+            for _name, sl, sr, sb, st, wl, wr, wb, wt in current:
+                incoming_fact = _clip_tuple((sl, sr, sb, st), overlap)
+                retained_fact = (
+                    None if wl is None
+                    else _clip_tuple((wl, wr, wb, wt), overlap))
+                if incoming_fact != retained_fact:
+                    return True
+
+            missing = conn.execute('''
+                SELECT w.name, w.left, w.right, w.bottom, w.top
+                FROM edge_regions w
+                WHERE w.window_id = ?
+                  AND NOT EXISTS (
+                      SELECT 1 FROM stage_regions s WHERE s.name = w.name)
+            ''', (wid,))
+            for _name, wl, wr, wb, wt in missing:
+                if _clip_tuple((wl, wr, wb, wt), overlap) is not None:
+                    return True
+        return False
+
+
+def _parse_window_header(raw):
+    try:
+        obj = json.loads(raw)
+    except ValueError as exc:
+        raise ValueError('invalid window header JSON') from exc
+    if not isinstance(obj, list) or len(obj) != 4 or obj[0] != 'window':
+        raise ValueError('invalid window header')
+    window_id = _validate_window_id(obj[1])
+    revision = _validate_revision(obj[2])
+    bounds = _parse_rectangle_array(obj[3], 'window bounds')
+    return window_id, revision, bounds
+
+
+def _parse_region_record(obj):
+    if not isinstance(obj, list) or len(obj) != 5:
+        raise ValueError('region record must be a five-element array')
+    name = _validate_window_name(obj[0])
+    rect = _parse_rectangle_array(obj[1:], 'region rectangle')
+    return name, rect
+
+
+def _verify_end_tail(tail, count, digest):
+    if not isinstance(tail, list) or len(tail) != 3 or tail[0] != 'end':
+        raise ValueError('invalid window end line')
+    declared_count = tail[1]
+    declared_digest = tail[2]
+    if (type(declared_count) is not int
+            or not 0 <= declared_count <= _WINDOW_REGION_MAX):
+        raise ValueError('invalid end count')
+    if (not isinstance(declared_digest, str)
+            or _SHA256_HEX.fullmatch(declared_digest) is None):
+        raise ValueError('invalid end digest')
+    if declared_count != count:
+        raise ValueError('end count does not match region line count')
+    if not hmac.compare_digest(declared_digest, digest.hexdigest()):
+        raise ValueError('window package sha256 mismatch')
