@@ -16,6 +16,10 @@ class ReleaseConflict(Exception):
     """A stored region is neither its old nor its target rectangle."""
 
 
+class IndexUnavailable(Exception):
+    """The known-bad index cannot answer for this integer point."""
+
+
 def _coordinates(values):
     if any(type(value) is not int or not -(2**31) <= value < 2**31 for value in values):
         raise ValueError('coordinates must be signed int32')
@@ -364,6 +368,55 @@ def _clip_closed_rectangle(rectangle, guard):
     return left, right, bottom, top
 
 
+def _decode_index_rectangle(values):
+    """Return the legal int32 index rectangle encoded by a row, else None."""
+    if any(value is None for value in values):
+        return None
+    try:
+        rectangle = Rectangle(*values)
+    except ValueError:
+        return None
+    return rectangle
+
+
+def _difference_minus(outer, inner):
+    """Closed integer rectangles covering ``outer`` minus ``inner``."""
+    pl, pr, pb, pt = outer
+    ql, qr, qb, qt = inner
+    pieces = []
+    # Above and below the inner band, spanning all of outer's width.
+    if pb <= min(pt, qb - 1):
+        pieces.append((pl, pr, pb, min(pt, qb - 1)))
+    if max(pb, qt + 1) <= pt:
+        pieces.append((pl, pr, max(pb, qt + 1), pt))
+    # Within the inner band's rows, the outer pieces left and right of it.
+    mb, mt = max(pb, qb), min(pt, qt)
+    if mb <= mt:
+        if pl <= min(pr, ql - 1):
+            pieces.append((pl, min(pr, ql - 1), mb, mt))
+        if max(pl, qr + 1) <= pr:
+            pieces.append((max(pl, qr + 1), pr, mb, mt))
+    return pieces
+
+
+def _audit_windows(actual, indexed):
+    """Closed integer rectangles of points whose index result is unreliable.
+
+    A point is affected only when exactly one of the region's old index
+    rectangle and its authority rectangle covers it.  A missing index row
+    contributes no index coverage, so its affected set is just the authority
+    rectangle.  Behaviour is the union across findings; a covered-by-both or
+    covered-by-neither point is reliable even if global counts coincide.
+    """
+    al, ar, ab, at = actual.left, actual.right, actual.bottom, actual.top
+    if indexed is None:
+        return [(al, ar, ab, at)]
+    il, ir, ib, it = indexed.left, indexed.right, indexed.bottom, indexed.top
+    pieces = _difference_minus((al, ar, ab, at), (il, ir, ib, it))
+    pieces.extend(_difference_minus((il, ir, ib, it), (al, ar, ab, at)))
+    return pieces
+
+
 class _RunComponentEngine:
     """Sweep weighted gap runs and maintain 4-connected components.
 
@@ -686,11 +739,32 @@ def _select_probes(masks, sizes, probes, budget):
 
 
 class Coverage:
+    _AUDIT_REGION_MAX = 65536
+    _AUDIT_BATCH_MAX = 128
+    _AUDIT_META_KEY = 'enabled'
+
     def __init__(self, path):
         self.path = path
         with self._db(write=True) as db:
             db.execute('CREATE TABLE IF NOT EXISTS areas (id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL)')
             db.execute('CREATE VIRTUAL TABLE IF NOT EXISTS boxes USING rtree_i32(id,left,right,bottom,top)')
+            db.execute('CREATE TABLE IF NOT EXISTS audit_meta '
+                       '(key TEXT PRIMARY KEY, value INTEGER NOT NULL)')
+            db.execute('CREATE TABLE IF NOT EXISTS audit_regions '
+                       '(name TEXT PRIMARY KEY, left INTEGER NOT NULL, '
+                       'right INTEGER NOT NULL, bottom INTEGER NOT NULL, '
+                       'top INTEGER NOT NULL)')
+            db.execute('CREATE TABLE IF NOT EXISTS audit_findings '
+                       '(name TEXT PRIMARY KEY, '
+                       'actual_left INTEGER NOT NULL, actual_right INTEGER NOT NULL, '
+                       'actual_bottom INTEGER NOT NULL, actual_top INTEGER NOT NULL, '
+                       'indexed_left INTEGER, indexed_right INTEGER, '
+                       'indexed_bottom INTEGER, indexed_top INTEGER)')
+            db.execute('CREATE TABLE IF NOT EXISTS audit_windows '
+                       '(name TEXT NOT NULL, '
+                       'left INTEGER NOT NULL, '
+                       'right INTEGER NOT NULL, bottom INTEGER NOT NULL, '
+                       'top INTEGER NOT NULL)')
 
     @contextmanager
     def _db(self, *, write=False):
@@ -698,27 +772,242 @@ class Coverage:
             db.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
             yield db
 
+    # ------------------------------------------------------------------
+    # Shared row helpers
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _audit_state(db):
+        try:
+            row = db.execute(
+                'SELECT value FROM audit_meta WHERE key=?',
+                (Coverage._AUDIT_META_KEY,)).fetchone()
+        except sqlite3.OperationalError:
+            return False
+        return row is not None and row[0] == 1
+
+    @staticmethod
+    def _require_enabled(db):
+        if not Coverage._audit_state(db):
+            raise RuntimeError('index audit is not enabled for this database')
+
+    @staticmethod
+    def _write_box(db, name, rectangle):
+        db.execute('INSERT OR IGNORE INTO areas(name) VALUES (?)', (name,))
+        key = db.execute('SELECT id FROM areas WHERE name=?', (name,)).fetchone()[0]
+        db.execute('INSERT OR REPLACE INTO boxes VALUES (?,?,?,?,?)',
+                   (key, rectangle.left, rectangle.right,
+                    rectangle.bottom, rectangle.top))
+
+    @staticmethod
+    def _delete_box(db, name):
+        row = db.execute('SELECT id FROM areas WHERE name=?', (name,)).fetchone()
+        if row is None:
+            return False
+        db.execute('DELETE FROM boxes WHERE id=?', row)
+        db.execute('DELETE FROM areas WHERE id=?', row)
+        return True
+
+    @staticmethod
+    def _load_authority(db):
+        rows = db.execute('SELECT name, left, right, bottom, top '
+                          'FROM audit_regions').fetchall()
+        return {name: Rectangle(left, right, bottom, top)
+                for name, left, right, bottom, top in rows}
+
+    @staticmethod
+    def _load_index_rows(db):
+        rows = db.execute('SELECT a.name, b.left, b.right, b.bottom, b.top '
+                          'FROM boxes b JOIN areas a ON a.id=b.id').fetchall()
+        return {name: (left, right, bottom, top)
+                for name, left, right, bottom, top in rows}
+
+    @staticmethod
+    def _insert_windows(db, rows):
+        for name, window in rows:
+            db.execute('INSERT INTO audit_windows(name, left, right, bottom, top) '
+                       'VALUES (?,?,?,?,?)', (name,) + window)
+
+    def _windows_for(self, name, actual, indexed):
+        return [(name, window)
+                for window in _audit_windows(actual, indexed)]
+
+    def _reconcile(self, db, names):
+        """Drop findings a normal write has just rewritten, with their windows."""
+        if not db.execute('SELECT 1 FROM audit_findings LIMIT 1').fetchone():
+            return
+        for name in names:
+            db.execute('DELETE FROM audit_windows WHERE name=?', (name,))
+            db.execute('DELETE FROM audit_findings WHERE name=?', (name,))
+
+    def _check_authority_capacity(self, db, name):
+        if db.execute('SELECT 1 FROM audit_regions WHERE name=?', (name,)).fetchone():
+            return
+        count = db.execute('SELECT COUNT(*) FROM audit_regions').fetchone()[0]
+        if count >= self._AUDIT_REGION_MAX:
+            raise ValueError('at most 65536 regions are supported')
+
+    def _current_enabled(self):
+        with self._db() as db:
+            return self._audit_state(db)
+
+    # ------------------------------------------------------------------
+    # Index audit
+    # ------------------------------------------------------------------
+    def enable_index_audit(self):
+        with self._db(write=True) as db:
+            if self._audit_state(db):
+                return None
+            raw = self._load_index_rows(db)
+            adopted = {}
+            for name, values in raw.items():
+                rectangle = _decode_index_rectangle(values)
+                if rectangle is not None:
+                    adopted[name] = rectangle
+            if len(adopted) > self._AUDIT_REGION_MAX:
+                raise ValueError('at most 65536 regions are supported')
+            for name in sorted(adopted):
+                rectangle = adopted[name]
+                db.execute('INSERT OR REPLACE INTO audit_regions '
+                           '(name, left, right, bottom, top) VALUES (?,?,?,?,?)',
+                           (name, rectangle.left, rectangle.right,
+                            rectangle.bottom, rectangle.top))
+            db.execute('INSERT INTO audit_meta(key, value) VALUES (?, ?)',
+                       (self._AUDIT_META_KEY, 1))
+        return None
+
+    def audit_index(self):
+        with self._db(write=True) as db:
+            self._require_enabled(db)
+            authority = self._load_authority(db)
+            raw = self._load_index_rows(db)
+            findings = []
+            windows = []
+            for name in sorted(authority):
+                actual = authority[name]
+                values = raw.get(name)
+                if values is None:
+                    faulty, indexed = True, None
+                else:
+                    indexed = _decode_index_rectangle(values)
+                    if indexed is None:
+                        # Outside the stated fault scope (not a legal
+                        # replacement rectangle), so it is not audited.
+                        continue
+                    faulty = indexed != actual
+                if not faulty:
+                    continue
+                findings.append((name, actual, indexed))
+                windows.extend(self._windows_for(name, actual, indexed))
+            db.execute('DELETE FROM audit_findings')
+            db.execute('DELETE FROM audit_windows')
+            for name, actual, indexed in findings:
+                db.execute(
+                    'INSERT INTO audit_findings VALUES (?,?,?,?,?,?,?,?,?)',
+                    (name, actual.left, actual.right, actual.bottom, actual.top,
+                     None if indexed is None else indexed.left,
+                     None if indexed is None else indexed.right,
+                     None if indexed is None else indexed.bottom,
+                     None if indexed is None else indexed.top))
+            self._insert_windows(db, windows)
+            return tuple(findings)
+
+    def match_indexed(self, x, y):
+        _coordinates((x, y))
+        with self._db() as db:
+            if not self._audit_state(db):
+                raise RuntimeError('index audit is not enabled for this database')
+            blocked = db.execute(
+                'SELECT 1 FROM audit_windows WHERE left<=? AND right>=? '
+                'AND bottom<=? AND top>=? LIMIT 1',
+                (x, x, y, y)).fetchone()
+            if blocked is not None:
+                raise IndexUnavailable()
+            rows = db.execute(
+                'SELECT a.name FROM boxes b JOIN areas a ON a.id=b.id '
+                'WHERE b.left<=? AND b.right>=? AND b.bottom<=? AND b.top>=? '
+                'ORDER BY a.name', (x, x, y, y))
+            return tuple(name for name, in rows)
+
+    def repair_index(self, batch, checkpoint):
+        if not self._current_enabled():
+            raise RuntimeError('index audit is not enabled for this database')
+        if type(batch) is not int or not 1 <= batch <= self._AUDIT_BATCH_MAX:
+            raise ValueError('batch must be an integer in [1, 128]')
+        if not callable(checkpoint):
+            raise ValueError('checkpoint must be callable')
+        total = 0
+        while True:
+            with self._db(write=True) as db:
+                self._require_enabled(db)
+                names = tuple(row[0] for row in db.execute(
+                    'SELECT name FROM audit_findings ORDER BY name LIMIT ?',
+                    (batch,)))
+                if not names:
+                    break
+                for name in names:
+                    row = db.execute(
+                        'SELECT left, right, bottom, top FROM audit_regions '
+                        'WHERE name=?', (name,)).fetchone()
+                    if row is None:
+                        self._delete_box(db, name)
+                    else:
+                        self._write_box(db, name, Rectangle(*row))
+                    db.execute('DELETE FROM audit_windows WHERE name=?', (name,))
+                    db.execute('DELETE FROM audit_findings WHERE name=?',
+                               (name,))
+            total += len(names)
+            checkpoint(names)
+        return total
+
     def set(self, name, area):
         if not isinstance(name, str) or not name or not isinstance(area, Rectangle):
             raise ValueError('expected a name and a rectangle')
         with self._db(write=True) as db:
-            db.execute('INSERT OR IGNORE INTO areas(name) VALUES (?)', (name,))
-            key = db.execute('SELECT id FROM areas WHERE name=?', (name,)).fetchone()[0]
-            db.execute('INSERT OR REPLACE INTO boxes VALUES (?,?,?,?,?)',
-                       (key, area.left, area.right, area.bottom, area.top))
+            enabled = self._audit_state(db)
+            if enabled:
+                self._check_authority_capacity(db, name)
+            self._write_box(db, name, area)
+            if enabled:
+                db.execute('INSERT OR REPLACE INTO audit_regions '
+                           '(name, left, right, bottom, top) VALUES (?,?,?,?,?)',
+                           (name, area.left, area.right, area.bottom, area.top))
+                self._reconcile(db, (name,))
 
     def remove(self, name):
         with self._db(write=True) as db:
+            enabled = self._audit_state(db)
             row = db.execute('SELECT id FROM areas WHERE name=?', (name,)).fetchone()
-            if row is None:
+            authority = (enabled
+                         and db.execute('SELECT 1 FROM audit_regions WHERE name=?',
+                                        (name,)).fetchone() is not None)
+            if row is None and not authority:
                 return False
-            db.execute('DELETE FROM boxes WHERE id=?', row)
-            db.execute('DELETE FROM areas WHERE id=?', row)
+            if row is not None:
+                db.execute('DELETE FROM boxes WHERE id=?', row)
+                db.execute('DELETE FROM areas WHERE id=?', row)
+            if enabled:
+                db.execute('DELETE FROM audit_regions WHERE name=?', (name,))
+                self._reconcile(db, (name,))
             return True
 
     def match(self, x, y):
         _coordinates((x, y))
         with self._db() as db:
+            if not self._audit_state(db):
+                rows = db.execute('SELECT a.name FROM boxes b JOIN areas a ON a.id=b.id '
+                                  'WHERE b.left<=? AND b.right>=? AND b.bottom<=? AND b.top>=? ORDER BY a.name',
+                                  (x, x, y, y))
+                return tuple(name for name, in rows)
+            authority = db.execute(
+                'SELECT name FROM audit_regions WHERE left<=? AND right>=? '
+                'AND bottom<=? AND top>=? ORDER BY name',
+                (x, x, y, y)).fetchall()
+            blocked = db.execute(
+                'SELECT 1 FROM audit_windows WHERE left<=? AND right>=? '
+                'AND bottom<=? AND top>=? LIMIT 1',
+                (x, x, y, y)).fetchone()
+            if blocked is not None:
+                return tuple(name for name, in authority)
             rows = db.execute('SELECT a.name FROM boxes b JOIN areas a ON a.id=b.id '
                               'WHERE b.left<=? AND b.right>=? AND b.bottom<=? AND b.top>=? ORDER BY a.name',
                               (x, x, y, y))
@@ -734,7 +1023,7 @@ class Coverage:
             raise ValueError('emit must be callable')
 
         # Load one consistent map section before any component is emitted.
-        snapshot = self._load_snapshot()
+        snapshot = self._load_snapshot(use_authority=True)
         engine = _RunComponentEngine(snapshot, bounds, minimum)
         for component_id in engine.sorted_root_order():
             anchor = _unpack_xy(engine.anchors[component_id])
@@ -749,7 +1038,7 @@ class Coverage:
         if not callable(emit):
             raise ValueError('emit must be callable')
 
-        snapshot = self._load_snapshot()
+        snapshot = self._load_snapshot(use_authority=True)
         # The same sweep builds connectivity, all-probe eligibility masks,
         # and compact run geometry used after the global choice is known.
         engine = _RunComponentEngine(
@@ -826,10 +1115,12 @@ class Coverage:
         if not _is_int(width) or not 1 <= width <= 3:
             raise ValueError('width must be an integer from 1 to 3')
 
-    def _load_snapshot(self, db=None):
+    def _load_snapshot(self, db=None, use_authority=False):
         if db is None:
             with self._db() as connection:
-                return self._load_snapshot(connection)
+                return self._load_snapshot(connection, use_authority)
+        if use_authority and self._audit_state(db):
+            return self._load_authority(db)
         rows = db.execute('SELECT a.name, b.left, b.right, b.bottom, b.top '
                           'FROM boxes b JOIN areas a ON a.id=b.id').fetchall()
         return {name: Rectangle(left, right, bottom, top)
@@ -871,13 +1162,30 @@ class Coverage:
             ) WITHOUT ROWID''')
             conn.execute('''
                 INSERT INTO _export_window_regions(name, left, right, bottom, top)
-                SELECT a.name,
-                       MAX(b.left, ?), MIN(b.right, ?),
-                       MAX(b.bottom, ?), MIN(b.top, ?)
-                FROM boxes b JOIN areas a ON a.id = b.id
-                WHERE b.left <= ? AND b.right >= ?
-                  AND b.bottom <= ? AND b.top >= ?
-            ''', (bl, br, bb, bt, br, bl, bt, bb))
+                SELECT name,
+                       MAX(left, ?), MIN(right, ?),
+                       MAX(bottom, ?), MIN(top, ?)
+                FROM (
+                    SELECT a.name AS name, b.left AS left, b.right AS right,
+                           b.bottom AS bottom, b.top AS top
+                    FROM boxes b JOIN areas a ON a.id = b.id
+                    WHERE b.left <= ? AND b.right >= ?
+                      AND b.bottom <= ? AND b.top >= ?
+                      AND NOT EXISTS (
+                          SELECT 1 FROM audit_meta
+                          WHERE key = ? AND value = 1)
+                    UNION ALL
+                    SELECT name, left, right, bottom, top
+                    FROM audit_regions
+                    WHERE left <= ? AND right >= ?
+                      AND bottom <= ? AND top >= ?
+                      AND EXISTS (
+                          SELECT 1 FROM audit_meta
+                          WHERE key = ? AND value = 1)
+                ) AS regions
+            ''', (bl, br, bb, bt, br, bl, bt, bb,
+                  Coverage._AUDIT_META_KEY,
+                  br, bl, bt, bb, Coverage._AUDIT_META_KEY))
             conn.commit()
 
             total = conn.execute(
@@ -944,7 +1252,7 @@ class Coverage:
         parsed, order = self._validate_changes(changes)
         guards = self._validate_guards(guards)
         self._validate_width(width)
-        snapshot = self._load_snapshot()
+        snapshot = self._load_snapshot(use_authority=True)
         self._check_name_limit(snapshot, parsed)
         pending = self._classify(snapshot, parsed, order)
         model = _GuardModel(guards, snapshot, parsed, order)
@@ -984,7 +1292,7 @@ class Coverage:
         if not callable(approve):
             raise ValueError('approve must be callable')
         ordered = tuple(sorted(wave))
-        snapshot = self._load_snapshot()
+        snapshot = self._load_snapshot(use_authority=True)
         self._check_name_limit(snapshot, parsed)
         verdict = self._judge(snapshot, parsed, order, ordered, guards, width)
         if isinstance(verdict, str):
@@ -995,11 +1303,23 @@ class Coverage:
         if not result:
             return 'declined'
         with self._db(write=True) as db:
-            current = self._load_snapshot(db)
+            current = self._load_snapshot(db, use_authority=True)
             self._check_name_limit(current, parsed)
             verdict = self._judge(current, parsed, order, ordered, guards, width)
             if isinstance(verdict, str):
                 return verdict
+            enabled = self._audit_state(db)
+            if enabled:
+                # COMMIT replicates a wave into the independent authority
+                # inside the same transaction, so its index changes and
+                # fault-clearing never split across a crash.  Only this wave
+                # changes the authority count; reject before writing.
+                authority = self._load_authority(db)
+                after = (len(set(authority) - set(ordered))
+                         + sum(1 for name in ordered
+                               if parsed[name][1] is not None))
+                if after > self._AUDIT_REGION_MAX:
+                    raise ValueError('at most 65536 regions are supported')
             for name in ordered:
                 target = parsed[name][1]
                 if target is None:
@@ -1012,6 +1332,18 @@ class Coverage:
                     key = db.execute('SELECT id FROM areas WHERE name=?', (name,)).fetchone()[0]
                     db.execute('INSERT OR REPLACE INTO boxes VALUES (?,?,?,?,?)',
                                (key, target.left, target.right, target.bottom, target.top))
+            if enabled:
+                for name in ordered:
+                    target = parsed[name][1]
+                    if target is None:
+                        db.execute('DELETE FROM audit_regions WHERE name=?', (name,))
+                    else:
+                        db.execute('INSERT OR REPLACE INTO audit_regions '
+                                   '(name, left, right, bottom, top) '
+                                   'VALUES (?,?,?,?,?)',
+                                   (name, target.left, target.right,
+                                    target.bottom, target.top))
+                self._reconcile(db, ordered)
         return 'applied'
 
 

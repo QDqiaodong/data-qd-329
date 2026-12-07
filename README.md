@@ -90,3 +90,47 @@ with identical baseline counts and change-coverage signatures share one compact
 record, which keeps a full 12-change, 32-guard, 1024-region map within a 64 MiB
 address space even when a guard spans the whole int32 coordinate range.
 
+## Online index audit and batched repair
+
+`enable_index_audit()` adopts the geometry currently stored in the index as an
+independent authoritative copy (`audit_regions`) and returns `None`. The adoption
+takes effect atomically and the fact that the audit is enabled is persisted, so
+calling it again or reopening the database never overwrites the authority with a
+later (possibly broken) index. Once enabled, `set`, `remove`, and a successful
+`apply_wave` update the authority and the index together, and drop any known fault
+for the names they write. Rejected waves have no side effects. Gap scanning,
+probe planning, release planning, wave judgement, and `export_window` all read the
+authority geometry. On a database that is not enabled every original entry point
+keeps its old behaviour; the new entry points raise `RuntimeError`.
+
+`audit_index()` compares the authority with the index at one snapshot, installs
+the findings and the derived query restrictions together, and returns
+`(name, actual, indexed)` tuples in name order. `actual` is a `Rectangle`; `indexed`
+is `None` for a missing index row. Only two fault shapes are in scope: an authority
+region whose index rectangle is gone, or whose index rectangle is a different
+legal rectangle. Audit records, for each unresolved fault, the integer points where
+the old index and the authority rectangle cover exactly one of them. Their union
+is persisted and is the affected-point set.
+
+`match_indexed(x, y)` raises `IndexUnavailable` at affected points and otherwise
+returns the same tuple as `match`. It reads the index, names, and audit state only;
+it never reads the authority rectangles. Ordinary `match` still returns the
+authority result at affected points. Points covered by both the old and the new
+rectangle remain index-eligible, and a missing and a surplus region at the same
+point are not allowed to cancel each other.
+
+`repair_index(batch, checkpoint)` fixes identified faults. Each transaction takes
+at most `batch` still-unresolved names in name order and rewrites their index rows
+from the authority geometry in force at that moment, making the repaired results
+and read eligibility take effect together. After every non-empty committed batch it
+calls `checkpoint(names)` with the batch's name tuple; the callback may pause, and
+another process can still query and edit the map through the old entry points
+meanwhile. Callback exceptions propagate unchanged, and a crash or reopen resumes
+the remaining names without reverting committed batches or restoring coordinates
+that a normal write has since replaced. With nothing to repair it calls no
+checkpoint and returns the total number of names committed, across this call.
+`batch` is a non-boolean integer in 1..128 and the callback must be callable;
+invalid arguments raise `ValueError`. Enabled databases accept up to 65536 regions
+and raise `ValueError` without partial writes beyond that.
+
+
