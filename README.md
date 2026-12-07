@@ -18,3 +18,39 @@ Expected demonstration output
 ```text
 boundary=north,west invalid_box=rejected reopened_missing=none moved_inside=north
 ```
+
+## Staged maintenance releases
+
+`plan_release(changes, guards, width)` plans a sequence of waves that moves the
+stored map toward a target while every guarded rectangle keeps its replica count
+inside the configured inclusive bounds after each wave.
+
+- `changes` maps at most 12 region names to `(old, target)` rectangles; `None`
+  means the region does not exist. A stored region equal to its target is done,
+  one equal to its old rectangle is pending, and anything else raises
+  `ReleaseConflict`.
+- `guards` is a list of at most 32 `(rectangle, minimum, maximum)` triples whose
+  bounds are integers from 0 to 1024. Every integer point inside a guard is
+  checked, including its boundary; overlapping guards all apply at once.
+- `width` (1-3) limits how many pending regions each wave may publish atomically.
+
+The result is a tuple of waves, each wave a tuple of names sorted ascending. The
+fewest-wave schedule wins, with the lexicographically smallest wave sequence
+breaking ties. An already-complete safe map returns `()`; if no schedule exists
+the result is `None`.
+
+`apply_wave(changes, guards, width, wave, approve)` runs one operator-supplied
+wave. It returns `stale` when a named region is already at its target, `unsafe`
+when the current or next state violates a guard, `stranded` when both states are
+safe but no schedule can finish afterwards, `declined` when the approval callback
+returns `False`, and `applied` after a successful atomic commit. The callback is
+invoked once with the sorted wave and must return a real `bool`; an exception
+propagates unchanged. After approval the same wave is re-judged against the map as
+it exists at commit time, so changes made by another process while approval was
+paused are always observed, and a failed commit writes nothing.
+
+Safety is evaluated on an integer boundary grid per guard rectangle. Grid cells
+with identical baseline counts and change-coverage signatures share one compact
+record, which keeps a full 12-change, 32-guard, 1024-region map within a 64 MiB
+address space even when a guard spans the whole int32 coordinate range.
+
