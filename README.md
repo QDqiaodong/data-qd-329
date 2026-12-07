@@ -55,6 +55,45 @@ uses coordinate-boundary compression, weighted horizontal runs, compact
 union-find labels, and fixed-width arrays so full int32 ranges and more than
 200,000 components remain practical in a 64 MiB address space.
 
+## Route contact periods and continuous relay planning
+
+`route_contacts(vertices, names, emit)` walks one polyline of 2–32 integer
+`(x, y)` vertices joined by nonzero horizontal or vertical segments (turns
+and revisits allowed; coordinates stay signed int32). Step offsets are unit
+steps from the start, beginning at 0 and growing through revisits. It loads
+one authoritative map section (the audit authority when index audit is
+enabled, otherwise the index rows) and, for each of the at most 8 distinct
+1–64-byte printable-ASCII names (unknown names have no coverage), emits every
+maximal closed integer-offset contact period as
+`emit(start, end, name)` in `(start, end, name)` sorted order. Endpoints may
+be equal; adjacent integer steps inside one region merge into one period.
+The method returns `None`. The snapshot is fully materialized before the
+first callback, so map updates committed from a callback do not change the
+running output; a callback exception propagates unchanged and stops delivery.
+
+`plan_handoffs(vertices, names, gates, min_run, max_run, max_switches)`
+returns the lexicographically smallest `(name, end_offset)` tuple sequence
+of the plan with the fewest switches (at most `max_switches`, 0–6) from one
+current authoritative map section, or `None` when no complete relay exists.
+Every segment is continuously covered by one named region; its length
+`end_offset - start_offset`, including the first and last segment, must lie
+in `[min_run, max_run]` where `1 <= min_run <= max_run <= 31*(2**32-1)` and
+booleans are rejected as integers. `gates` maps at most 16
+`(from_name, to_name)` keys of two distinct candidate names to closed
+`Rectangle` windows; an unconfigured direction is forbidden. Adjacent
+segments must use different names (a name may be reused after leaving), and
+they hand off at one shared integer offset whose coordinate lies in both
+regions' contact and in the directed gate rectangle; the handoff may lie
+inside a contact period rather than at an endpoint. The final offset equals
+the total route length.
+
+Contact and gate facts are reduced to inclusive offset intervals per vertex
+segment and solved with layered forward reachability plus backward interval
+projection and lexicographic reconstruction, so a segment spanning the full
+int32 axis (over four billion steps) is handled in O(segments × names ×
+interval counts) time and compact memory without enumerating steps. Invalid
+vertices, names, gates, or run/switch parameters raise `ValueError`.
+
 ## Staged maintenance releases
 
 `plan_release(changes, guards, width)` plans a sequence of waves that moves the

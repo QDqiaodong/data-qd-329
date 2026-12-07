@@ -738,6 +738,306 @@ def _select_probes(masks, sizes, probes, budget):
     return best_mask, best_gained, best_cost, best_names
 
 
+# ---------------------------------------------------------------------------
+# Moving-collection route contacts and continuous relay planning
+# ---------------------------------------------------------------------------
+
+_ROUTE_NAME_LIMIT = 8
+_ROUTE_NAME_BYTES_MAX = 64
+_ROUTE_VERTEX_MIN = 2
+_ROUTE_VERTEX_MAX = 32
+_ROUTE_GATE_LIMIT = 16
+_ROUTE_MAX_SWITCHES = 6
+# At most 31 nonzero axis-aligned segments, each spanning the full signed
+# int32 axis range, so the longest route is exactly 31 * (2**32 - 1) steps.
+_ROUTE_MAX_RUN = 31 * (2 ** 32 - 1)
+
+
+def _validate_route_name(name):
+    if not isinstance(name, str):
+        raise ValueError('route region names must be strings')
+    try:
+        raw = name.encode('ascii')
+    except UnicodeEncodeError as exc:
+        raise ValueError(
+            'route region names must be printable ASCII') from exc
+    if (not 1 <= len(raw) <= _ROUTE_NAME_BYTES_MAX
+            or any(not 32 <= byte <= 126 for byte in raw)):
+        raise ValueError(
+            'route region names must be 1-64 bytes of printable ASCII')
+    return name
+
+
+def _validate_route_names(names):
+    if isinstance(names, str) or not isinstance(names, (list, tuple)):
+        raise ValueError('names must be a sequence of at most 8 region names')
+    if len(names) > _ROUTE_NAME_LIMIT:
+        raise ValueError('at most 8 route region names are supported')
+    normalized = []
+    seen = set()
+    for name in names:
+        _validate_route_name(name)
+        if name in seen:
+            raise ValueError('route region names must be distinct')
+        seen.add(name)
+        normalized.append(name)
+    return tuple(normalized)
+
+
+def _validate_route_vertices(vertices):
+    if (not isinstance(vertices, (list, tuple))
+            or not _ROUTE_VERTEX_MIN <= len(vertices) <= _ROUTE_VERTEX_MAX):
+        raise ValueError('vertices must be a sequence of 2..32 integer points')
+    points = []
+    for point in vertices:
+        if not isinstance(point, (list, tuple)) or len(point) != 2:
+            raise ValueError('each vertex must be an (x, y) pair')
+        x, y = point
+        # _coordinates rejects booleans, non-integers and out-of-int32 values.
+        _coordinates((x, y))
+        points.append((x, y))
+    for index in range(len(points) - 1):
+        x0, y0 = points[index]
+        x1, y1 = points[index + 1]
+        horizontal = y0 == y1 and x0 != x1
+        vertical = x0 == x1 and y0 != y1
+        if not horizontal and not vertical:
+            raise ValueError(
+                'every consecutive vertex pair must be a nonzero horizontal '
+                'or vertical segment')
+    return tuple(points)
+
+
+def _validate_route_gates(gates):
+    if not isinstance(gates, Mapping):
+        raise ValueError(
+            'gates must be a mapping of (from_name, to_name) to Rectangle')
+    if len(gates) > _ROUTE_GATE_LIMIT:
+        raise ValueError('at most 16 handoff gates are supported')
+    normalized = {}
+    for key, rectangle in gates.items():
+        if not isinstance(key, (list, tuple)) or len(key) != 2:
+            raise ValueError('each gate key must be a (from_name, to_name) pair')
+        from_name, to_name = key
+        _validate_route_name(from_name)
+        _validate_route_name(to_name)
+        if from_name == to_name:
+            raise ValueError('gate endpoints must be two distinct region names')
+        if not isinstance(rectangle, Rectangle):
+            raise ValueError('each gate value must be a Rectangle')
+        normalized[(from_name, to_name)] = rectangle
+    return normalized
+
+
+def _validate_route_run_limits(min_run, max_run, max_switches):
+    if type(min_run) is not int or not 1 <= min_run <= _ROUTE_MAX_RUN:
+        raise ValueError(
+            f'min_run must be a non-boolean integer in [1, {_ROUTE_MAX_RUN}]')
+    if (type(max_run) is not int
+            or not min_run <= max_run <= _ROUTE_MAX_RUN):
+        raise ValueError(
+            'max_run must be a non-boolean integer with '
+            f'min_run <= max_run <= {_ROUTE_MAX_RUN}')
+    if (type(max_switches) is not int
+            or not 0 <= max_switches <= _ROUTE_MAX_SWITCHES):
+        raise ValueError(
+            'max_switches must be a non-boolean integer in [0, 6]')
+
+
+def _merge_offset_intervals(intervals):
+    """Merge inclusive integer offset intervals; adjacent runs stay one."""
+    ordered = sorted((int(lo), int(hi)) for lo, hi in intervals
+                     if lo <= hi)
+    merged = []
+    for lo, hi in ordered:
+        if merged and lo <= merged[-1][1] + 1:
+            if hi > merged[-1][1]:
+                merged[-1] = (merged[-1][0], hi)
+        else:
+            merged.append((lo, hi))
+    return tuple(merged)
+
+
+def _intersect_offset_intervals(left, right):
+    """Intersection of two merged inclusive interval sequences."""
+    result = []
+    i = j = 0
+    while i < len(left) and j < len(right):
+        lo = max(left[i][0], right[j][0])
+        hi = min(left[i][1], right[j][1])
+        if lo <= hi:
+            result.append((lo, hi))
+        if left[i][1] < right[j][1]:
+            i += 1
+        else:
+            j += 1
+    return tuple(result)
+
+
+def _offset_interval_contains(intervals, value):
+    for lo, hi in intervals:
+        if lo <= value <= hi:
+            return True
+        if lo > value:
+            return False
+    return False
+
+
+class _Route:
+    """An offset-indexed axis-aligned polyline.
+
+    Every geometric fact is reduced to inclusive integer step-offset
+    intervals per vertex segment, so a segment spanning the whole int32 axis
+    (over four billion unit steps) costs O(1) memory and time.  Revisits keep
+    distinct global offsets because the cumulative ``base`` grows along the
+    walk.
+    """
+
+    __slots__ = ('points', 'segments', 'length')
+
+    def __init__(self, vertices):
+        self.points = _validate_route_vertices(vertices)
+        segments = []
+        base = 0
+        for (x0, y0), (x1, y1) in zip(self.points, self.points[1:]):
+            length = abs(x1 - x0) if y0 == y1 else abs(y1 - y0)
+            segments.append((base, length, x0, y0, x1, y1))
+            base += length
+        self.segments = tuple(segments)
+        self.length = base
+
+    def segment_interval(self, segment, rectangle):
+        """Global inclusive offsets covered by ``rectangle`` on one segment."""
+        base, _length, x0, y0, x1, y1 = segment
+        if y0 == y1:  # horizontal segment at fixed y
+            if not rectangle.bottom <= y0 <= rectangle.top:
+                return None
+            low = max(min(x0, x1), rectangle.left)
+            high = min(max(x0, x1), rectangle.right)
+            if low > high:
+                return None
+            if x1 > x0:
+                step_lo, step_hi = low - x0, high - x0
+            else:  # travelling toward smaller x
+                step_lo, step_hi = x0 - high, x0 - low
+        else:  # vertical segment at fixed x
+            if not rectangle.left <= x0 <= rectangle.right:
+                return None
+            low = max(min(y0, y1), rectangle.bottom)
+            high = min(max(y0, y1), rectangle.top)
+            if low > high:
+                return None
+            if y1 > y0:
+                step_lo, step_hi = low - y0, high - y0
+            else:  # travelling toward smaller y
+                step_lo, step_hi = y0 - high, y0 - low
+        return base + step_lo, base + step_hi
+
+    def intervals_for(self, rectangle):
+        """All maximal merged contact offsets of one rectangle on the route."""
+        if rectangle is None:
+            return ()
+        pieces = []
+        for segment in self.segments:
+            interval = self.segment_interval(segment, rectangle)
+            if interval is not None:
+                pieces.append(interval)
+        return _merge_offset_intervals(pieces)
+
+
+def _forward_segment_ends(p_starts, contacts, min_run, max_run):
+    """Project possible segment start offsets to its possible end offsets.
+
+    A segment named by one region must stay inside a single maximal contact
+    interval ``[cs, ce]`` of that region and have integer length in
+    ``[min_run, max_run]``.  Over a contiguous start range the achievable end
+    offsets form one contiguous integer interval per contact, so no unit step
+    is enumerated.
+    """
+    produced = []
+    m, m_max = min_run, max_run
+    for u, v in p_starts:
+        for cs, ce in contacts:
+            pu = max(u, cs)
+            pv = min(v, ce)
+            if pu > pv:
+                continue
+            # A start p can only host a segment of at least m steps inside C
+            # when p + m <= ce.
+            q = min(pv, ce - m)
+            if pu > q:
+                continue
+            lo = pu + m
+            hi = min(q + m_max, ce)
+            if lo <= hi:
+                produced.append((lo, hi))
+    return _merge_offset_intervals(produced)
+
+
+def _backward_segment_starts(h_ends, contacts, min_run, max_run):
+    """Inverse projection: possible segment start offsets for given ends."""
+    produced = []
+    m, m_max = min_run, max_run
+    for hl, hr in h_ends:
+        for cs, ce in contacts:
+            a = max(hl, cs)
+            d = min(hr, ce)
+            if a > d:
+                continue
+            lo = max(a - m_max, cs)
+            hi = min(d - m, ce)
+            if lo <= hi:
+                produced.append((lo, hi))
+    return _merge_offset_intervals(produced)
+
+
+def _route_plan_exists_layers(route, names, contacts, gate_sets,
+                              min_run, max_run, max_switches):
+    """Layer-wise forward reachability.
+
+    Layer k maps a region name to the union of offsets at which a valid
+    k-segment prefix ending with that name can stand.  A boundary p between
+    names a and b additionally has to lie in the merged offset set of gate
+    ``(a, b)``.  Returns the first feasible segment count k (minimal switches
+    + 1) and the list of layers, or ``None`` when nothing reaches the route
+    end within the switch budget.
+    """
+    limit_segments = max_switches + 1
+    layers = []
+    total = route.length
+    for k in range(1, limit_segments + 1):
+        current = {name: () for name in names}
+        if k == 1:
+            for name in names:
+                current[name] = _forward_segment_ends(
+                    ((0, 0),), contacts[name], min_run, max_run)
+        else:
+            previous = layers[-1]
+            for from_name in names:
+                from_set = previous[from_name]
+                if not from_set:
+                    continue
+                for to_name in names:
+                    if to_name == from_name:
+                        continue
+                    gate_set = gate_sets.get((from_name, to_name))
+                    if not gate_set:
+                        continue
+                    boundary = _intersect_offset_intervals(from_set, gate_set)
+                    if not boundary:
+                        continue
+                    ends = _forward_segment_ends(
+                        boundary, contacts[to_name], min_run, max_run)
+                    if ends:
+                        current[to_name] = _merge_offset_intervals(
+                            list(current[to_name]) + list(ends))
+        layers.append(current)
+        if any(_offset_interval_contains(current[name], total)
+               for name in names):
+            return k, layers
+    return None
+
+
 class Coverage:
     _AUDIT_REGION_MAX = 65536
     _AUDIT_BATCH_MAX = 128
@@ -1063,6 +1363,165 @@ class Coverage:
             emit(anchor, normalized_probes[probe_bit][0], point)
 
         return selected_names, gained, total_cost
+
+    # ------------------------------------------------------------------
+    # Moving-collection route contacts and relay planning
+    # ------------------------------------------------------------------
+    def _load_named_snapshot(self, names):
+        """One consistent read of exactly the requested candidate regions.
+
+        The audit authority wins whenever auditing is enabled; otherwise the
+        SQLite rtree-backed index rows are the current map section.
+        """
+        if not names:
+            return {}
+        placeholders = ','.join('?' for _ in names)
+        with self._db() as db:
+            if self._audit_state(db):
+                rows = db.execute(
+                    f'SELECT name, left, right, bottom, top '
+                    f'FROM audit_regions WHERE name IN ({placeholders})',
+                    names).fetchall()
+            else:
+                rows = db.execute(
+                    f'SELECT a.name, b.left, b.right, b.bottom, b.top '
+                    f'FROM boxes b JOIN areas a ON a.id = b.id '
+                    f'WHERE a.name IN ({placeholders})',
+                    names).fetchall()
+        return {name: Rectangle(left, right, bottom, top)
+                for name, left, right, bottom, top in rows}
+
+    def route_contacts(self, vertices, names, emit):
+        route = _Route(vertices)
+        normalized_names = _validate_route_names(names)
+        if not callable(emit):
+            raise ValueError('emit must be callable')
+
+        # Load the whole output section once; commits made by emit callbacks
+        # affect only later calls.  Geometry comes from the authoritative
+        # copy when index audit is enabled.
+        snapshot = self._load_named_snapshot(normalized_names)
+
+        records = []
+        for name in normalized_names:
+            intervals = route.intervals_for(snapshot.get(name))
+            for start, end in intervals:
+                records.append((start, end, name))
+        # Canonical delivery order is the (start, end, name) key itself.
+        records.sort()
+        for start, end, name in records:
+            emit(start, end, name)
+        return None
+
+    def plan_handoffs(self, vertices, names, gates, min_run, max_run,
+                      max_switches):
+        route = _Route(vertices)
+        normalized_names = _validate_route_names(names)
+        normalized_gates = _validate_route_gates(gates)
+        _validate_route_run_limits(min_run, max_run, max_switches)
+
+        snapshot = self._load_named_snapshot(normalized_names)
+        contacts = {
+            name: route.intervals_for(snapshot.get(name))
+            for name in normalized_names}
+        gate_sets = {
+            key: route.intervals_for(rectangle)
+            for key, rectangle in normalized_gates.items()}
+
+        solved = _route_plan_exists_layers(
+            route, normalized_names, contacts, gate_sets,
+            min_run, max_run, max_switches)
+        if solved is None:
+            return None
+        segment_count, _layers = solved
+        total = route.length
+        ordered_names = tuple(sorted(normalized_names))
+
+        # Backward reachability B[r][name]: start offsets from which exactly r
+        # further segments, whose first segment carries ``name``, can reach
+        # the route end.  B[1] is the final segment; deeper layers project a
+        # preceding segment through its contact and run-length band.
+        backward = {1: {}}
+        final_layer = {}
+        for name in normalized_names:
+            pieces = []
+            for cs, ce in contacts[name]:
+                if cs <= total <= ce:
+                    lo = max(cs, total - max_run)
+                    hi = min(ce, total - min_run)
+                    if lo <= hi:
+                        pieces.append((lo, hi))
+            final_layer[name] = _merge_offset_intervals(pieces)
+        backward[1] = final_layer
+        for remaining in range(2, segment_count):
+            layer = {name: () for name in normalized_names}
+            previous = backward[remaining - 1]
+            for first_name in normalized_names:
+                pieces = []
+                for next_name in normalized_names:
+                    if next_name == first_name:
+                        continue
+                    gate_set = gate_sets.get((first_name, next_name))
+                    if not gate_set:
+                        continue
+                    end_set = _intersect_offset_intervals(
+                        previous[next_name], gate_set)
+                    if not end_set:
+                        continue
+                    pieces.extend(_backward_segment_starts(
+                        end_set, contacts[first_name],
+                        min_run, max_run))
+                layer[first_name] = _merge_offset_intervals(pieces)
+            backward[remaining] = layer
+
+        # Greedy lexicographic reconstruction: at every position pick the
+        # smallest name that still admits a completion, then the smallest
+        # end offset for that name.  The forward layers proved that a plan
+        # with the minimal switch count exists, so the oracle never fails.
+        plan = []
+        start_offset = 0
+        previous_name = None
+        for position in range(1, segment_count + 1):
+            remaining_after = segment_count - position
+            chosen = None
+            for name in ordered_names:
+                if previous_name is not None and name == previous_name:
+                    continue
+                if previous_name is not None:
+                    gate_set = gate_sets.get((previous_name, name))
+                    if not gate_set or not _offset_interval_contains(
+                            gate_set, start_offset):
+                        continue
+                end_set = _forward_segment_ends(
+                    ((start_offset, start_offset),), contacts[name],
+                    min_run, max_run)
+                if position == segment_count:
+                    if _offset_interval_contains(end_set, total):
+                        chosen = (name, total)
+                        break
+                    continue
+                completion = []
+                suffix_layer = backward[remaining_after]
+                for next_name in ordered_names:
+                    if next_name == name:
+                        continue
+                    gate_set = gate_sets.get((name, next_name))
+                    if not gate_set:
+                        continue
+                    completion.extend(_intersect_offset_intervals(
+                        suffix_layer[next_name], gate_set))
+                completion = _merge_offset_intervals(completion)
+                candidates = _intersect_offset_intervals(end_set, completion)
+                if candidates:
+                    chosen = (name, candidates[0][0])
+                    break
+            if chosen is None:
+                return None
+            name, end_offset = chosen
+            plan.append((name, end_offset))
+            start_offset = end_offset
+            previous_name = name
+        return tuple(plan)
 
     # ------------------------------------------------------------------
     # Release planning
