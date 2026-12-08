@@ -298,6 +298,357 @@ def _schedule(model, pending, width, start_mask=0):
     return None
 
 
+# ---------------------------------------------------------------------------
+# Order-preserving coverage ranks and contiguous shard rebalancing
+# ---------------------------------------------------------------------------
+
+_SHARD_REGION_MAX = 1024
+_SHARD_POINT_MAX = 64
+_SHARD_WORKER_MIN = 2
+_SHARD_WORKER_MAX = 6
+_SHARD_CAPACITY_MAX = 1 << 64
+
+
+def _validate_shard_pair(value, description):
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        raise ValueError(f'{description} must be an (x, y) coordinate pair')
+    x, y = value
+    # _coordinates rejects booleans, non-integers and out-of-int32 values.
+    _coordinates((x, y))
+    return x, y
+
+
+def _validate_shard_point(point, bounds, description):
+    x, y = _validate_shard_pair(point, description)
+    if not (bounds.left <= x <= bounds.right
+            and bounds.bottom <= y <= bounds.top):
+        raise ValueError(f'{description} must lie inside bounds')
+    return x, y
+
+
+def _validate_shard_points(points, bounds):
+    if isinstance(points, str) or not isinstance(points, (list, tuple)):
+        raise ValueError('points must be a sequence of (x, y) pairs')
+    if len(points) > _SHARD_POINT_MAX:
+        raise ValueError(f'at most {_SHARD_POINT_MAX} points are supported')
+    return tuple(_validate_shard_point(point, bounds, 'point')
+                 for point in points)
+
+
+def _validate_shard_limits(limits):
+    if isinstance(limits, str) or not isinstance(limits, (list, tuple)):
+        raise ValueError('limits must be a sequence of capacity pairs')
+    if not _SHARD_WORKER_MIN <= len(limits) <= _SHARD_WORKER_MAX:
+        raise ValueError('limits must contain 2..6 worker capacity pairs')
+    normalized = []
+    for item in limits:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            raise ValueError('each limit must be a (minimum, maximum) pair')
+        low, high = item
+        # bool is an int subclass but capacity bounds must be real integers.
+        if type(low) is not int or type(high) is not int:
+            raise ValueError('capacity bounds must be non-boolean integers')
+        if not 0 <= low <= _SHARD_CAPACITY_MAX:
+            raise ValueError('capacity lower bound must be in [0, 2**64]')
+        if not 0 <= high <= _SHARD_CAPACITY_MAX:
+            raise ValueError('capacity upper bound must be in [0, 2**64]')
+        if low > high:
+            raise ValueError('capacity minimum must not exceed maximum')
+        normalized.append((low, high))
+    return tuple(normalized)
+
+
+def _validate_shard_fences(fences, worker_count, bounds):
+    if isinstance(fences, str) or not isinstance(fences, (list, tuple)):
+        raise ValueError('fences must be a sequence of (x, y) coordinates')
+    if len(fences) != worker_count - 1:
+        raise ValueError('fences must have exactly worker_count - 1 coordinates')
+    normalized = []
+    previous = None
+    for fence in fences:
+        coordinate = _validate_shard_point(fence, bounds, 'fence')
+        if previous is not None and coordinate <= previous:
+            raise ValueError('fence coordinates must be strictly ascending '
+                             'in (x, y) lexicographic order')
+        previous = coordinate
+        normalized.append(coordinate)
+    return tuple(normalized)
+
+
+def _validate_shard_pins(pins, bounds):
+    if isinstance(pins, str) or not isinstance(pins, (list, tuple)):
+        raise ValueError('pins must be a sequence of (x, y) coordinates')
+    if len(pins) > _SHARD_POINT_MAX:
+        raise ValueError(f'at most {_SHARD_POINT_MAX} pins are supported')
+    normalized = []
+    seen = set()
+    for pin in pins:
+        coordinate = _validate_shard_point(pin, bounds, 'pin')
+        if coordinate in seen:
+            raise ValueError('pins must be distinct')
+        seen.add(coordinate)
+        normalized.append(coordinate)
+    return tuple(normalized)
+
+
+class _OrderedCoverage:
+    """Distinct covered integer points of one map section in (x, y) order.
+
+    Every clipped rectangle boundary becomes an x or y grid line, so coverage
+    is constant inside each compressed x-slab.  A slab contributes
+    ``width * covered_y_length`` addresses, and rank facts plus rank->coordinate
+    lookup are answered from the compressed runs without enumerating the
+    potentially 2**64 integer points of a full int32 plane.
+    """
+
+    __slots__ = ('bounds', 'xs', 'ys', 'nx', 'ny', 'grid_spans',
+                 'covered_y', 'prefix', 'total')
+
+    def __init__(self, snapshot, bounds):
+        self.bounds = bounds
+        bl, br = bounds.left, bounds.right
+        bb, bt = bounds.bottom, bounds.top
+        x_lines = {bl, br + 1}
+        y_lines = {bb, bt + 1}
+        spans = []
+        for rectangle in snapshot.values():
+            clipped = _clip_closed_rectangle(rectangle, bounds)
+            if clipped is None:
+                continue
+            left, right, bottom, top = clipped
+            x0, x1 = left, right + 1
+            y0, y1 = bottom, top + 1
+            spans.append((x0, x1, y0, y1))
+            x_lines.add(x0)
+            x_lines.add(x1)
+            y_lines.add(y0)
+            y_lines.add(y1)
+        self.xs = sorted(x_lines)
+        self.ys = sorted(y_lines)
+        self.nx = len(self.xs) - 1
+        self.ny = len(self.ys) - 1
+        self.grid_spans = tuple(
+            (bisect_left(self.xs, x0), bisect_left(self.xs, x1),
+             bisect_left(self.ys, y0), bisect_left(self.ys, y1))
+            for x0, x1, y0, y1 in spans)
+
+        # Sweep x-slabs, maintaining the covered-count profile over y cells.
+        events = [[] for _ in range(self.nx + 1)]
+        for xi0, xi1, yj0, yj1 in self.grid_spans:
+            events[xi0].append((yj0, yj1, 1))
+            events[xi1].append((yj0, yj1, -1))
+        y_count = [0] * self.ny
+        covered_y = [0] * self.nx
+        for i in range(self.nx):
+            for yj0, yj1, delta in events[i]:
+                for j in range(yj0, yj1):
+                    y_count[j] += delta
+            length = 0
+            j = 0
+            while j < self.ny:
+                if y_count[j] <= 0:
+                    j += 1
+                    continue
+                run_end = j
+                while run_end < self.ny and y_count[run_end] > 0:
+                    run_end += 1
+                length += self.ys[run_end] - self.ys[j]
+                j = run_end
+            covered_y[i] = length
+        self.covered_y = tuple(covered_y)
+
+        # prefix[i] = number of addresses in grid slabs strictly before i.
+        prefix = [0] * (self.nx + 1)
+        for i in range(self.nx):
+            prefix[i + 1] = (prefix[i]
+                             + (self.xs[i + 1] - self.xs[i]) * covered_y[i])
+        self.prefix = tuple(prefix)
+        self.total = prefix[self.nx]
+
+    def y_runs(self, slab):
+        """Merged covered half-open y intervals of one x-slab."""
+        ys = self.ys
+        intervals = []
+        for xi0, xi1, yj0, yj1 in self.grid_spans:
+            if xi0 <= slab < xi1:
+                intervals.append((ys[yj0], ys[yj1]))
+        intervals.sort()
+        runs = []
+        for start, end in intervals:
+            if runs and start <= runs[-1][1]:
+                if end > runs[-1][1]:
+                    runs[-1] = (runs[-1][0], end)
+            else:
+                runs.append((start, end))
+        return tuple(runs)
+
+    def rank_and_covered(self, x, y):
+        """Return (addresses strictly before (x, y), whether it is covered).
+
+        For an uncovered coordinate the first component is its insertion rank
+        in the sorted distinct address set.
+        """
+        slab = bisect_right(self.xs, x) - 1
+        base = (self.prefix[slab]
+                + (x - self.xs[slab]) * self.covered_y[slab])
+        before = 0
+        covered = False
+        for start, end in self.y_runs(slab):
+            if start <= y < end:
+                covered = True
+            before += max(0, min(end, y) - start)
+        return base + before, covered
+
+    def coordinate_at_rank(self, rank):
+        """Coordinate of the address at ``rank``; None for rank == total."""
+        if rank == self.total:
+            return None
+        slab = bisect_right(self.prefix, rank) - 1
+        local = rank - self.prefix[slab]
+        y_columns = self.covered_y[slab]
+        column, within_column = divmod(local, y_columns)
+        x = self.xs[slab] + column
+        consumed = 0
+        for start, end in self.y_runs(slab):
+            length = end - start
+            if within_column < consumed + length:
+                return x, start + (within_column - consumed)
+            consumed += length
+        raise RuntimeError('compressed rank mapping failed')
+
+
+def _shard_overlap(left_old, right_old, left_new, right_new):
+    """Exact length of the intersection of two half-open rank intervals."""
+    low = max(left_old, left_new)
+    high = min(right_old, right_new)
+    return high - low if high > low else 0
+
+
+def _solve_shard_boundaries(worker_count, total, old_cuts, limits, pins):
+    """Optimal non-decreasing boundary ranks for one re-sharding.
+
+    Variables are R_0=0 <.. non-decreasing ..> R_k=total with k workers;
+    shard i has size R_{i+1}-R_i and must lie in limits[i].  Pins are
+    (rank, old_worker) and impose R_o <= rank < R_{o+1}.  The objective
+    maximizes same-worker address overlap (equivalently minimizes migrations),
+    with the lexicographically smallest (R_1, ..., R_{k-1}) winning ties.
+
+    The objective is piecewise linear with breakpoints only at the old cuts
+    and pin ranks.  Inside one ordering regime it is linear over a
+    difference-constraint polytope whose matrix is totally unimodular, so an
+    integer optimum sits at a vertex whose coordinates are event anchors
+    propagated along the chain edges through tight capacity bounds
+    (L_i or U_i).  The candidate closure below contains every such vertex; the
+    final chain DP enforces all constraints and applies the exact objective
+    and lexicographic tie-break.
+    """
+    k = worker_count
+    lower = tuple(item[0] for item in limits)
+    upper = tuple(item[1] for item in limits)
+
+    pin_low = [0] * (k + 1)
+    pin_high = [total] * (k + 1)
+    pin_low[0] = pin_high[0] = 0
+    pin_low[k] = pin_high[k] = total
+    for rank, old_worker in pins:
+        # R_o <= rank < R_{o+1}; integer ranks make the right bound rank + 1.
+        if rank < pin_high[old_worker]:
+            pin_high[old_worker] = rank
+        right_lower = rank + 1
+        if right_lower > pin_low[old_worker + 1]:
+            pin_low[old_worker + 1] = right_lower
+    for node in range(k + 1):
+        if pin_low[node] > pin_high[node]:
+            return None
+
+    anchors = {0, total}
+    anchors.update(old_cuts[1:k])
+    for rank, _old_worker in pins:
+        anchors.add(rank)
+        anchors.add(rank + 1)
+    anchor_values = set()
+    for value in anchors:
+        anchor_values.add(value)
+        # Integer strict-order regime boundaries sit one unit off a constant.
+        anchor_values.add(value - 1)
+        anchor_values.add(value + 1)
+
+    candidates = [None] * (k + 1)
+    candidates[0] = (0,)
+    candidates[k] = (total,)
+    for node_index in range(1, k):
+        values = set()
+        for anchor in anchor_values:
+            for anchor_node in range(k + 1):
+                if node_index >= anchor_node:
+                    edges = range(anchor_node, node_index)
+                    for mask in range(1 << len(edges)):
+                        value = anchor
+                        for offset, edge in enumerate(edges):
+                            step = (upper[edge] if (mask >> offset) & 1
+                                    else lower[edge])
+                            value += step
+                        values.add(value)
+                else:
+                    edges = range(node_index, anchor_node)
+                    for mask in range(1 << len(edges)):
+                        value = anchor
+                        for offset, edge in enumerate(edges):
+                            step = (upper[edge] if (mask >> offset) & 1
+                                    else lower[edge])
+                            value -= step
+                        values.add(value)
+        candidates[node_index] = tuple(sorted(
+            value for value in values
+            if 0 <= value <= total
+            and pin_low[node_index] <= value <= pin_high[node_index]))
+        if not candidates[node_index]:
+            return None
+
+    # Layer DP: state R_i = value maps to (best same-worker overlap, path
+    # (R_0, ..., R_i)); for a fixed state only the best score and then the
+    # lexicographically smallest prefix can matter.
+    dp = {0: (0, (0,))}
+    for edge in range(k):
+        next_values = candidates[edge + 1]
+        current_sorted = sorted(dp)
+        next_dp = {}
+        cap_low, cap_high = lower[edge], upper[edge]
+        old_left, old_right = old_cuts[edge], old_cuts[edge + 1]
+        for new_right in next_values:
+            band_low = new_right - cap_high
+            band_high = new_right - cap_low
+            first = bisect_left(current_sorted, band_low)
+            last = bisect_right(current_sorted, band_high)
+            best_score = None
+            best_path = None
+            for position in range(first, last):
+                new_left = current_sorted[position]
+                score, path = dp[new_left]
+                if cap_low <= new_right - new_left <= cap_high:
+                    candidate_score = score + _shard_overlap(
+                        old_left, old_right, new_left, new_right)
+                    candidate_path = path + (new_right,)
+                    if (best_score is None
+                            or candidate_score > best_score
+                            or (candidate_score == best_score
+                                and candidate_path < best_path)):
+                        best_score = candidate_score
+                        best_path = candidate_path
+            if best_score is not None:
+                next_dp[new_right] = (best_score, best_path)
+        dp = next_dp
+        if not dp:
+            return None
+
+    final = dp.get(total)
+    if final is None:
+        return None
+    stay_score, full_path = final
+    boundary_ranks = full_path[1:-1]
+    return boundary_ranks, total - stay_score
+
+
 _COORD_BIAS = 1 << 31
 _UINT32_MASK = (1 << 32) - 1
 _UINT64_MAX = (1 << 64) - 1
@@ -1363,6 +1714,85 @@ class Coverage:
             emit(anchor, normalized_probes[probe_bit][0], point)
 
         return selected_names, gained, total_cost
+
+    # ------------------------------------------------------------------
+    # Order-preserving coverage ranks and shard rebalancing
+    # ------------------------------------------------------------------
+    def coverage_rank(self, bounds, points):
+        """Inventory ranks for probe points against one current map section.
+
+        Returns ``(total_covered_addresses, ((rank_before, covered), ...))``
+        in the caller's point order.  Every call loads exactly one snapshot;
+        the audit authority geometry wins when index audit is enabled.  The
+        call is read-only.
+        """
+        _validate_bounds(bounds)
+        normalized_points = _validate_shard_points(points, bounds)
+        snapshot = self._load_snapshot(use_authority=True)
+        if len(snapshot) > _SHARD_REGION_MAX:
+            raise ValueError('at most 1024 regions are supported')
+        ordered = _OrderedCoverage(snapshot, bounds)
+        results = tuple(ordered.rank_and_covered(x, y)
+                       for x, y in normalized_points)
+        return ordered.total, results
+
+    def plan_shards(self, bounds, fences, limits, pins):
+        """Rebalance contiguous worker shards with minimum migration.
+
+        ``fences`` are the old ascending (x, y) cut coordinates (a coordinate
+        equal to a cut belongs to the right worker); ``limits`` gives each
+        worker's inclusive ``(min, max)`` address count; ``pins`` are distinct
+        in-flight covered addresses that must keep their old worker.
+
+        Returns ``(fence_items, counts, migrations)`` where each fence item
+        is ``(rank, coordinate_at_rank)`` (coordinate ``None`` at rank total),
+        or ``None`` when capacity or pin constraints are unsatisfiable (which
+        includes a pinned address that lost coverage).  Read-only and based on
+        one current map section.
+        """
+        _validate_bounds(bounds)
+        normalized_limits = _validate_shard_limits(limits)
+        worker_count = len(normalized_limits)
+        normalized_fences = _validate_shard_fences(
+            fences, worker_count, bounds)
+        normalized_pins = _validate_shard_pins(pins, bounds)
+
+        snapshot = self._load_snapshot(use_authority=True)
+        if len(snapshot) > _SHARD_REGION_MAX:
+            raise ValueError('at most 1024 regions are supported')
+        ordered = _OrderedCoverage(snapshot, bounds)
+        total = ordered.total
+
+        # Old coordinate cuts become insertion ranks: ranks strictly below the
+        # fence coordinate stay left; the fence point itself (when covered) and
+        # everything at or after it goes to the right worker.
+        old_cuts = [0] * (worker_count + 1)
+        old_cuts[worker_count] = total
+        for index, (fx, fy) in enumerate(normalized_fences, start=1):
+            old_cuts[index] = ordered.rank_and_covered(fx, fy)[0]
+        old_cuts = tuple(old_cuts)
+
+        pin_facts = []
+        for px, py in normalized_pins:
+            rank, covered = ordered.rank_and_covered(px, py)
+            if not covered:
+                return None
+            old_worker = bisect_right(old_cuts, rank) - 1
+            pin_facts.append((rank, old_worker))
+
+        solved = _solve_shard_boundaries(
+            worker_count, total, old_cuts, normalized_limits, tuple(pin_facts))
+        if solved is None:
+            return None
+        boundary_ranks, migration = solved
+
+        fence_items = tuple(
+            (rank, ordered.coordinate_at_rank(rank))
+            for rank in boundary_ranks)
+        extended = (0,) + boundary_ranks + (total,)
+        counts = tuple(extended[i + 1] - extended[i]
+                       for i in range(worker_count))
+        return fence_items, counts, migration
 
     # ------------------------------------------------------------------
     # Moving-collection route contacts and relay planning

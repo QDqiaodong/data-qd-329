@@ -55,6 +55,50 @@ uses coordinate-boundary compression, weighted horizontal runs, compact
 union-find labels, and fixed-width arrays so full int32 ranges and more than
 200,000 components remain practical in a 64 MiB address space.
 
+## Coverage ranks and order-preserving shard rebalancing
+
+The coverage address set is the set of distinct integer `(x, y)` points inside
+a closed `Rectangle` `bounds` covered by at least one current region; overlaps
+count once and points are sorted lexicographically by `(x, y)` with ranks
+starting at 0. Both entries load exactly one current map section (the audit
+authority when index audit is enabled, otherwise the rtree index rows), read
+only, accept at most 1024 regions, and raise `ValueError` for invalid
+arguments or an oversized base map. Coordinate arguments must be non-boolean
+signed int32 pairs inside `bounds`; capacity bounds are non-boolean integers in
+`[0, 2**64]` with `minimum <= maximum`.
+
+`coverage_rank(bounds, points)` returns `(total, results)` where `total` is the
+number of distinct covered addresses and `results` is a tuple aligned with the
+at most 64 `points` (empty allowed, duplicates allowed). Each result is
+`(rank_before, covered)`: the number of address-set points strictly
+lexicographically before the queried point and whether the point itself is
+covered. An uncovered point receives its insertion rank.
+
+`plan_shards(bounds, fences, limits, pins)` rebalances 2–6 workers. `limits`
+is the per-worker inclusive `(minimum, maximum)` address-count band in worker
+order. `fences` has exactly `workers - 1` strictly ascending `(x, y)`
+coordinates defining the old contiguous shards; a point equal to a fence
+belongs to the right worker. `pins` is at most 64 distinct covered in-flight
+addresses, each of which must remain in its old worker; a pin that lost
+coverage (or any capacity/pin contradiction) makes the call return `None`.
+
+New shards are non-decreasing boundary ranks `r_i` with shard `i` holding
+ranks `[r_i, r_{i+1})` (endpoints `0` and `total`), so empty shards are
+allowed and every shard must satisfy its capacity band and pin constraints.
+The plan first minimizes the number of addresses whose worker changes (an
+address crossing several old fences is counted once) and then chooses the
+lexicographically smallest rank tuple. On success it returns
+`(fence_items, counts, migrations)`: `fence_items` is a tuple of
+`(r, coordinate_at_rank_r)` pairs with `coordinate` an `(x, y)` tuple and
+`None` for a boundary at rank `total` (after the last address); `counts` is the
+exact per-shard address count and `migrations` the exact moved-address count.
+
+The ordered set is compressed into O(regions) x-slabs with merged covered
+y-runs, so a full int32 plane (`2**64` addresses) is handled with exact Python
+integers and O(R) working memory; the optimizer is a small chain dynamic
+program over the finite vertex-closure candidates of the difference-constraint
+capacity system, with exact overlap scoring and lexicographic reconstruction.
+
 ## Route contact periods and continuous relay planning
 
 `route_contacts(vertices, names, emit)` walks one polyline of 2–32 integer
